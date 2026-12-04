@@ -1,0 +1,6 @@
+{
+  "name": "Auralis",
+  "description": "Auralis — Privacy-first, ad-free Android music player with offline downloads, synced lyrics, shareable cards, and personal listening stats.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
