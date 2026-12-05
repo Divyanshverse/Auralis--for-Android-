@@ -3,6 +3,7 @@ package com.example.player
 import android.app.PendingIntent
 import android.content.Intent
 import androidx.annotation.OptIn
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
@@ -18,7 +19,7 @@ class PulseBeatPlaybackService : MediaSessionService() {
         super.onCreate()
         val notificationProvider = DefaultMediaNotificationProvider.Builder(applicationContext)
             .build().apply {
-                setSmallIcon(R.drawable.ic_launcher_foreground)
+                setSmallIcon(R.drawable.ic_notification_audio)
             }
         setMediaNotificationProvider(notificationProvider)
 
@@ -44,8 +45,8 @@ class PulseBeatPlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
-            stopSelf()
+        if (player == null || !player.playWhenReady || player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) {
+            pauseAllPlayersAndStopSelf()
         }
     }
 

@@ -1,9 +1,9 @@
 package com.example.player
 
+import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
-import android.os.Build
+import android.os.Handler
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -14,11 +14,19 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import com.example.model.RepeatModeState
 import com.example.model.SongTrack
 import com.example.model.SoundPreset
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,6 +67,9 @@ object PulseBeatPlayerManager {
     val state: StateFlow<PlayerPlaybackState> = _state.asStateFlow()
 
     private var progressJob: Job? = null
+    private var idleCodecReleaseJob: Job? = null
+    private var codecRecoveryJob: Job? = null
+    private var codecRecoveryAttempts = 0
     private var crossfadeTriggerLock = false
 
     // Callbacks back to ViewModel for Wrapped stats, auto-queue, and end-of-track sleep timer
@@ -94,6 +105,51 @@ object PulseBeatPlayerManager {
             )
             .build()
 
+        // Prefer software audio decoders (c2.android.* / OMX.google.*) to avoid hardware MediaCodec
+        // resource manager contention, with full fallback enabled.
+        val softwareFirstAudioCodecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+            val defaultDecoders = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                mimeType,
+                requiresSecureDecoder,
+                requiresTunnelingDecoder
+            )
+            if (defaultDecoders.size <= 1) {
+                defaultDecoders
+            } else {
+                val (softwareDecoders, hardwareDecoders) = defaultDecoders.partition { info: MediaCodecInfo ->
+                    info.softwareOnly ||
+                        !info.hardwareAccelerated ||
+                        info.name.startsWith("c2.android.", ignoreCase = true) ||
+                        info.name.startsWith("OMX.google.", ignoreCase = true)
+                }
+                softwareDecoders + hardwareDecoders
+            }
+        }
+
+        // Audio-only RenderersFactory: never instantiate video or image MediaCodec renderers
+        // even when streaming AAC inside .mp4 containers.
+        val renderersFactory = object : DefaultRenderersFactory(appContext) {
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>
+            ) {
+                // Intentionally empty: audio-only player
+            }
+
+            override fun buildImageRenderers(out: ArrayList<Renderer>) {
+                // Intentionally empty: audio-only player
+            }
+        }.apply {
+            setEnableDecoderFallback(true)
+            setMediaCodecSelector(softwareFirstAudioCodecSelector)
+        }
+
         val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
             .setDataSourceFactory(AudioCacheSingleton.createSmartDataSourceFactory(appContext))
 
@@ -102,11 +158,12 @@ object PulseBeatPlayerManager {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        val player = ExoPlayer.Builder(appContext)
+        val player = ExoPlayer.Builder(appContext, renderersFactory)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
         player.addListener(object : Player.Listener {
@@ -116,6 +173,11 @@ object PulseBeatPlayerManager {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _state.value = _state.value.copy(isPlaying = isPlaying)
+                if (isPlaying) {
+                    idleCodecReleaseJob?.cancel()
+                } else {
+                    scheduleIdleCodecRelease()
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -125,8 +187,11 @@ object PulseBeatPlayerManager {
                     isBuffering = isBuffering,
                     durationMs = if (duration > 0L) duration else (_state.value.currentTrack?.durationSec?.times(1000L) ?: 0L)
                 )
-                if (playbackState == Player.STATE_READY && player.audioSessionId > 0) {
-                    audioEffects.bindToAudioSession(player.audioSessionId)
+                if (playbackState == Player.STATE_READY) {
+                    codecRecoveryAttempts = 0
+                    if (player.audioSessionId > 0) {
+                        audioEffects.bindToAudioSession(player.audioSessionId)
+                    }
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     handlePlaybackEnded()
@@ -138,13 +203,16 @@ object PulseBeatPlayerManager {
                 val q = _state.value.queue
                 if (idx in q.indices) {
                     val newTrack = q[idx]
-                    resetListeningTracker(newTrack.id)
-                    _state.value = _state.value.copy(
-                        currentTrack = newTrack,
-                        currentIndex = idx,
-                        positionMs = 0L,
-                        durationMs = newTrack.durationSec * 1000L
-                    )
+                    if (newTrack.id != _state.value.currentTrack?.id) {
+                        codecRecoveryAttempts = 0
+                        resetListeningTracker(newTrack.id)
+                        _state.value = _state.value.copy(
+                            currentTrack = newTrack,
+                            currentIndex = idx,
+                            positionMs = 0L,
+                            durationMs = newTrack.durationSec * 1000L
+                        )
+                    }
                     if (idx >= q.size - 2) {
                         onQueueNearEnd?.invoke(newTrack)
                     }
@@ -152,7 +220,48 @@ object PulseBeatPlayerManager {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // Gracefully advance to next song if a single stream fails
+                val isCodecReclaimedOrFailed =
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+
+                val savedPos = player.currentPosition.coerceAtLeast(_state.value.positionMs).coerceAtLeast(0L)
+                val wasWantingToPlay = player.playWhenReady && _state.value.isPlaying
+
+                if (isCodecReclaimedOrFailed) {
+                    if (!wasWantingToPlay) {
+                        // Codec was reclaimed while paused/backgrounded; stay paused at savedPos
+                        // and re-prepare on next Play tap.
+                        _state.value = _state.value.copy(
+                            isPlaying = false,
+                            isBuffering = false,
+                            positionMs = savedPos
+                        )
+                        return
+                    }
+
+                    if (codecRecoveryAttempts < 3) {
+                        codecRecoveryAttempts++
+                        codecRecoveryJob?.cancel()
+                        codecRecoveryJob = scope.launch {
+                            delay(250L * codecRecoveryAttempts)
+                            val p = exoPlayer ?: return@launch
+                            val targetIdx = _state.value.currentIndex.coerceAtLeast(0)
+                            if (p.mediaItemCount == 0 && _state.value.queue.isNotEmpty()) {
+                                val items = _state.value.queue.map { buildMediaItem(it) }
+                                p.setMediaItems(items, targetIdx, savedPos)
+                            } else if (targetIdx < p.mediaItemCount) {
+                                p.seekTo(targetIdx, savedPos)
+                            }
+                            p.prepare()
+                            p.play()
+                        }
+                        return
+                    }
+                }
+
+                // Gracefully advance to next song if a single stream fails after retries
+                codecRecoveryAttempts = 0
                 val q = _state.value.queue
                 val idx = _state.value.currentIndex
                 if (idx + 1 < q.size) {
@@ -164,6 +273,29 @@ object PulseBeatPlayerManager {
         })
 
         return player
+    }
+
+    /**
+     * Proactively releases the active MediaCodec when playback remains paused for >10 seconds
+     * so Android's ResourceManagerService never forcefully kills an idle codec in the background.
+     * The exact playback position is preserved in [_state] and restored seamlessly on resume.
+     */
+    private fun scheduleIdleCodecRelease() {
+        idleCodecReleaseJob?.cancel()
+        idleCodecReleaseJob = scope.launch {
+            delay(10_000L)
+            val p = exoPlayer ?: return@launch
+            if (!p.isPlaying && !p.playWhenReady && p.playbackState == Player.STATE_READY) {
+                val currentPos = p.currentPosition.coerceAtLeast(_state.value.positionMs).coerceAtLeast(0L)
+                _state.value = _state.value.copy(
+                    positionMs = currentPos,
+                    isPlaying = false,
+                    isBuffering = false
+                )
+                audioEffects.release()
+                p.stop()
+            }
+        }
     }
 
     private fun resetListeningTracker(songId: String) {
@@ -180,7 +312,11 @@ object PulseBeatPlayerManager {
             while (isActive) {
                 val p = exoPlayer
                 if (p != null) {
-                    val pos = p.currentPosition.coerceAtLeast(0L)
+                    val pos = if (p.playbackState == Player.STATE_IDLE) {
+                        _state.value.positionMs.coerceAtLeast(0L)
+                    } else {
+                        p.currentPosition.coerceAtLeast(0L)
+                    }
                     val buf = p.bufferedPosition.coerceAtLeast(pos)
                     val dur = p.duration.takeIf { it > 0L }
                         ?: (_state.value.currentTrack?.durationSec?.times(1000L) ?: 0L)
@@ -271,7 +407,7 @@ object PulseBeatPlayerManager {
     }
 
     @Volatile
-    private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<androidx.media3.session.MediaController>? = null
+    private var controllerFuture: ListenableFuture<MediaController>? = null
 
     fun ensureForegroundServiceStarted(context: Context) {
         try {
@@ -279,11 +415,11 @@ object PulseBeatPlayerManager {
             if (controllerFuture == null) {
                 synchronized(this) {
                     if (controllerFuture == null) {
-                        val sessionToken = androidx.media3.session.SessionToken(
+                        val sessionToken = SessionToken(
                             appContext,
-                            android.content.ComponentName(appContext, PulseBeatPlaybackService::class.java)
+                            ComponentName(appContext, PulseBeatPlaybackService::class.java)
                         )
-                        controllerFuture = androidx.media3.session.MediaController.Builder(appContext, sessionToken)
+                        controllerFuture = MediaController.Builder(appContext, sessionToken)
                             .buildAsync()
                     }
                 }
@@ -297,6 +433,10 @@ object PulseBeatPlayerManager {
         track: SongTrack,
         queue: List<SongTrack> = listOf(track)
     ) {
+        idleCodecReleaseJob?.cancel()
+        codecRecoveryJob?.cancel()
+        codecRecoveryAttempts = 0
+
         val player = getOrCreatePlayer(context)
         ensureForegroundServiceStarted(context)
 
@@ -347,12 +487,26 @@ object PulseBeatPlayerManager {
 
     fun togglePlayPause(context: Context) {
         val player = getOrCreatePlayer(context)
+        ensureForegroundServiceStarted(context)
         if (player.isPlaying) {
             player.pause()
         } else {
-            if (player.playbackState == Player.STATE_IDLE && _state.value.currentTrack != null) {
-                val cur = _state.value.currentTrack!!
-                playTrackWithQueue(context, cur, _state.value.queue)
+            idleCodecReleaseJob?.cancel()
+            val st = _state.value
+            if (player.playbackState == Player.STATE_IDLE && st.currentTrack != null) {
+                val resumeIdx = st.currentIndex.coerceIn(0, (st.queue.size - 1).coerceAtLeast(0))
+                val resumePos = st.positionMs.coerceAtLeast(0L)
+                if (player.mediaItemCount == 0 && st.queue.isNotEmpty()) {
+                    val items = st.queue.map { buildMediaItem(it) }
+                    player.setMediaItems(items, resumeIdx, resumePos)
+                } else if (resumeIdx < player.mediaItemCount) {
+                    player.seekTo(resumeIdx, resumePos)
+                }
+                player.prepare()
+                player.play()
+            } else if (player.playbackState == Player.STATE_ENDED && st.currentTrack != null) {
+                player.seekTo(st.currentIndex.coerceAtLeast(0), 0L)
+                player.play()
             } else {
                 player.play()
             }
@@ -367,15 +521,21 @@ object PulseBeatPlayerManager {
         val p = exoPlayer ?: return
         val clamped = positionMs.coerceAtLeast(0L)
         lastTickPositionMs = clamped
-        p.seekTo(clamped)
         _state.value = _state.value.copy(positionMs = clamped)
+        if (p.playbackState != Player.STATE_IDLE) {
+            p.seekTo(clamped)
+        }
     }
 
     fun skipToPrevious() {
         val p = exoPlayer ?: return
         // Restarts song if > 3.5s elapsed, else goes to previous track
-        if (p.currentPosition > 3_500L) {
+        val currentPos = if (p.playbackState == Player.STATE_IDLE) _state.value.positionMs else p.currentPosition
+        if (currentPos > 3_500L) {
             seekTo(0L)
+            if (p.playbackState == Player.STATE_IDLE && _state.value.currentTrack != null) {
+                playQueueIndex(_state.value.currentIndex.coerceAtLeast(0))
+            }
             return
         }
         val st = _state.value
@@ -430,6 +590,10 @@ object PulseBeatPlayerManager {
     }
 
     fun playQueueIndex(index: Int) {
+        idleCodecReleaseJob?.cancel()
+        codecRecoveryJob?.cancel()
+        codecRecoveryAttempts = 0
+
         val p = exoPlayer ?: return
         val q = _state.value.queue
         if (index !in q.indices) return
@@ -444,6 +608,9 @@ object PulseBeatPlayerManager {
         p.volume = 1.0f
         if (index < p.mediaItemCount) {
             p.seekTo(index, 0L)
+            if (p.playbackState == Player.STATE_IDLE) {
+                p.prepare()
+            }
             p.play()
         } else {
             val items = q.map { buildMediaItem(it) }
@@ -551,7 +718,7 @@ object PulseBeatPlayerManager {
         val p = exoPlayer ?: return
         val curTrack = _state.value.currentTrack ?: return
         if (curTrack.isLocal) return
-        val savedPosition = p.currentPosition.coerceAtLeast(0L)
+        val savedPosition = p.currentPosition.coerceAtLeast(_state.value.positionMs).coerceAtLeast(0L)
         val wasPlaying = p.isPlaying
         val items = _state.value.queue.map { buildMediaItem(it) }
         val curIndex = _state.value.currentIndex.coerceAtLeast(0)
