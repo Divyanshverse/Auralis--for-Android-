@@ -136,5 +136,121 @@ data class DailyMixCardData(
     val title: String,
     val subtitle: String,
     val seedArtist: String,
+    val tracks: List<SongTrack>,
+    val secondaryArtworkUrl: String = "",
+    val isBlend: Boolean = false,
+    val blendArtists: List<String> = emptyList()
+)
+
+enum class DiscoveryLanguage(
+    val key: String,
+    val label: String,
+    val defaultArtists: List<String>,
+    val vibeKeyword: String
+) {
+    HINDI("hindi", "Hindi", listOf("Arijit Singh", "Pritam", "Shreya Ghoshal", "Atif Aslam", "Vishal Mishra"), "Hindi"),
+    ENGLISH("english", "English", listOf("The Weeknd", "Dua Lipa", "Bruno Mars", "Billie Eilish", "Coldplay"), "English Pop"),
+    PUNJABI("punjabi", "Punjabi", listOf("Diljit Dosanjh", "AP Dhillon", "Karan Aujla", "Shubh", "Sidhu Moose Wala"), "Punjabi"),
+    BHOJPURI("bhojpuri", "Bhojpuri", listOf("Pawan Singh", "Khesari Lal Yadav", "Neelkamal Singh", "Shilpi Raj"), "Bhojpuri"),
+    TAMIL("tamil", "Tamil", listOf("Anirudh Ravichander", "AR Rahman", "Yuvan Shankar Raja", "Sid Sriram"), "Tamil"),
+    TELUGU("telugu", "Telugu", listOf("Devi Sri Prasad", "Thaman S", "Sid Sriram", "Anirudh"), "Telugu"),
+    HARYANVI("haryanvi", "Haryanvi", listOf("Masoom Sharma", "Gulzaar Chhaniwala", "Khasa Aala Chahar", "Sapna Choudhary"), "Haryanvi"),
+    LOFI_INDIE("lofi_indie", "Indie & Lofi", listOf("Prateek Kuhad", "Anuv Jain", "Ritviz", "The Local Train"), "Indie Lofi")
+}
+
+enum class DiscoveryMood(
+    val key: String,
+    val label: String,
+    val shelfTitle: String,
+    val shelfSubtitle: String,
+    val queryVariants: List<String>
+) {
+    CHILL(
+        "chill", "Chill",
+        "Laid-Back Chill & Unwind", "Soft grooves, warm synths & effortless flow",
+        listOf("chill vibes songs", "late evening mellow hits", "soft aesthetic songs", "easy listening favorites")
+    ),
+    WORKOUT(
+        "workout", "Workout",
+        "Gym & High Energy Boost", "Driving basslines & adrenaline anthems",
+        listOf("workout pump songs", "high energy gym hits", "beast mode party tracks", "running upbeat hits")
+    ),
+    ROMANTIC(
+        "romantic", "Romantic",
+        "Love & Soulful Melodies", "Heartfelt vocals & timeless chemistry",
+        listOf("romantic love songs", "soulful melody hits", "dreamy acoustic love", "modern romantic ballads")
+    ),
+    SAD(
+        "sad", "Sad",
+        "Heartbreak & Late-Night Feels", "Raw emotion, piano lines & quiet reflection",
+        listOf("sad heartbreak songs", "emotional acoustic ballads", "lonely midnight melodies", "broken heart classics")
+    ),
+    PARTY(
+        "party", "Party",
+        "Weekend Party & Dancefloor", "Crowd-pleasers, club drops & high tempo",
+        listOf("party dancefloor hits", "club banger songs", "weekend DJ mix", "upbeat celebration tracks")
+    ),
+    DRIVE(
+        "drive", "Drive",
+        "Open Road & Night Drive", "Cruising beats made for highways & city lights",
+        listOf("night drive songs", "highway roadtrip playlist", "car bass cruising hits", "sunset drive vibes")
+    ),
+    FOCUS(
+        "focus", "Focus",
+        "Deep Focus & Study Flow", "Minimal distractions & steady instrumental warmth",
+        listOf("lofi study beats", "deep focus instrumental", "ambient chillhop mix", "coding focus music")
+    ),
+    ACOUSTIC(
+        "acoustic", "Acoustic",
+        "Unplugged & Acoustic Sessions", "Stripped-back guitars & intimate studio takes",
+        listOf("unplugged acoustic hits", "raw vocal live sessions", "indie acoustic favorites", "guitar cover chill")
+    )
+}
+
+enum class TimeOfDaySlot(
+    val key: String,
+    val badge: String,
+    val title: String,
+    val subtitle: String,
+    val queryKeywords: List<String>
+) {
+    MORNING(
+        "morning", "MORNING", "Morning Boost", "Fresh energy & uplifting starts",
+        listOf("morning fresh hits", "feel good acoustic morning", "sunrise uplifting songs")
+    ),
+    AFTERNOON(
+        "afternoon", "AFTERNOON", "Afternoon Groove", "Steady rhythms & sunny melodies",
+        listOf("afternoon groove hits", "upbeat workday playlist", "fresh trending pop")
+    ),
+    EVENING(
+        "evening", "EVENING", "Evening Unwind", "Golden-hour drives & mellow vocals",
+        listOf("evening chill drive", "sunset melody songs", "golden hour indie")
+    ),
+    LATE_NIGHT(
+        "late_night", "LATE NIGHT", "Late Night Sessions", "Atmospheric lofi & quiet midnight cuts",
+        listOf("late night lofi vibes", "midnight soulful songs", "after hours ambient")
+    )
+}
+
+data class TimeOfDayMixData(
+    val slot: TimeOfDaySlot,
+    val isCurrentNow: Boolean,
+    val subtitle: String,
     val tracks: List<SongTrack>
 )
+
+data class DiscoverWeeklyData(
+    val title: String,
+    val subtitle: String,
+    val seedSummary: String,
+    val rotationLabel: String,
+    val tracks: List<SongTrack>
+)
+
+data class ArtistRadioData(
+    val artistId: String,
+    val artistName: String,
+    val artworkUrl: String,
+    val subtitle: String
+)
+

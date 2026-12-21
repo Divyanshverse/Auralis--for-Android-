@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.PulseBeatRepository
 import com.example.ui.components.FloatingToastPill
 import com.example.ui.components.OfflineStatusBanner
 import com.example.ui.components.PulseBeatTopBar
@@ -74,12 +75,14 @@ import com.example.ui.screens.FullScreenNowPlayingSheet
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.LocalAudioScreen
+import com.example.ui.screens.MasterAdminConsoleSheet
 import com.example.ui.screens.NewPlaylistWithTrackDialog
 import com.example.ui.screens.RemoteCollectionDetailScreen
 import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.SettingsBottomSheet
 import com.example.ui.screens.ShareTrackSheet
 import com.example.ui.screens.SoundAndPlaybackSheet
+import com.example.ui.screens.TastePickerSheet
 import com.example.ui.screens.TrackContextMenuSheet
 import com.example.ui.screens.WrappedScreen
 import com.example.ui.theme.PbCanvas
@@ -184,6 +187,7 @@ fun PulseBeatAppRoot(
     val showSettingsSheet by viewModel.showSettingsSheet.collectAsStateWithLifecycle()
     val showAccountSheet by viewModel.showAccountSheet.collectAsStateWithLifecycle()
     val showFeedbackDialog by viewModel.showFeedbackDialog.collectAsStateWithLifecycle()
+    val showMasterAdminConsole by viewModel.showMasterAdminConsole.collectAsStateWithLifecycle()
     val shareSheetTrack by viewModel.shareSheetTrack.collectAsStateWithLifecycle()
     val contextMenuTrack by viewModel.contextMenuTrack.collectAsStateWithLifecycle()
     val addToPlaylistTrack by viewModel.addToPlaylistTrack.collectAsStateWithLifecycle()
@@ -204,9 +208,21 @@ fun PulseBeatAppRoot(
     val downloadedEntities by viewModel.downloadedEntities.collectAsStateWithLifecycle()
     val downloadingSongIds by viewModel.downloadingSongIds.collectAsStateWithLifecycle()
 
+    val allUsersPlaylists by viewModel.allUsersPlaylists.collectAsStateWithLifecycle()
+    val allLikedSongEntities by viewModel.allLikedSongEntities.collectAsStateWithLifecycle()
+    val allListeningStats by viewModel.allListeningStats.collectAsStateWithLifecycle()
+    val allDownloadedEntities by viewModel.allDownloadedEntities.collectAsStateWithLifecycle()
+    val allFeedbackReports by viewModel.allFeedbackReports.collectAsStateWithLifecycle()
+
     val discoveryCarousels by viewModel.discoveryCarousels.collectAsStateWithLifecycle()
     val dailyMixes by viewModel.dailyMixes.collectAsStateWithLifecycle()
     val isLoadingDailyMix by viewModel.isLoadingDailyMix.collectAsStateWithLifecycle()
+    val timeOfDayMixes by viewModel.timeOfDayMixes.collectAsStateWithLifecycle()
+    val discoverWeekly by viewModel.discoverWeekly.collectAsStateWithLifecycle()
+    val isLoadingDiscoverWeekly by viewModel.isLoadingDiscoverWeekly.collectAsStateWithLifecycle()
+    val curatedPlaylists by viewModel.curatedPlaylists.collectAsStateWithLifecycle()
+    val artistRadios by viewModel.artistRadios.collectAsStateWithLifecycle()
+    val showTastePickerSheet by viewModel.showTastePickerSheet.collectAsStateWithLifecycle()
 
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val searchFilter by viewModel.searchFilter.collectAsStateWithLifecycle()
@@ -230,7 +246,16 @@ fun PulseBeatAppRoot(
     val sleepRemainingSeconds by viewModel.sleepRemainingSeconds.collectAsStateWithLifecycle()
     val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
 
-    val activeAccount = accounts.firstOrNull { it.userId.equals(activeUserId, ignoreCase = true) }
+    val isMasterAdminActive = PulseBeatRepository.isMasterAdmin(activeUserId)
+    val activeAccount = if (isMasterAdminActive) {
+        com.example.data.UserAccountEntity(
+            userId = PulseBeatRepository.MASTER_ADMIN_ID,
+            displayName = "Admin (@nomercyblaze)",
+            avatarColorHex = "#1DB954"
+        )
+    } else {
+        accounts.firstOrNull { it.userId.equals(activeUserId, ignoreCase = true) }
+    }
     val likedSongIds = likedSongs.map { it.id }.toSet()
     val downloadedSongIds = downloadedEntities.map { it.songId }.toSet()
     val activeDetail = detailStack.lastOrNull()
@@ -257,7 +282,9 @@ fun PulseBeatAppRoot(
                         hasDetailBack = activeDetail != null,
                         activeAccount = activeAccount,
                         sleepRemainingSeconds = sleepRemainingSeconds,
+                        isMasterAdmin = isMasterAdminActive,
                         onBackClick = { viewModel.popDetail() },
+                        onOpenMasterAdminConsole = { viewModel.setShowMasterAdminConsole(true) },
                         onOpenFeedbackDialog = { viewModel.setShowFeedbackDialog(true) },
                         onOpenSoundSheet = { viewModel.setShowSoundSheet(true) },
                         onOpenSettingsSheet = { viewModel.setShowSettingsSheet(true) },
@@ -299,6 +326,7 @@ fun PulseBeatAppRoot(
                 when (val detail = activeDetail) {
                     is DetailDestination.CustomPlaylist -> {
                         val playlist = customPlaylists.firstOrNull { it.playlistId == detail.playlistId }
+                            ?: allUsersPlaylists.firstOrNull { it.playlistId == detail.playlistId }
                         if (playlist != null) {
                             CustomPlaylistDetailScreen(
                                 playlist = playlist,
@@ -315,6 +343,10 @@ fun PulseBeatAppRoot(
                                 onMoveTrack = { from, to -> viewModel.moveTrackInPlaylist(playlist.playlistId, from, to) },
                                 onRemoveTrackAt = { idx -> viewModel.removeTrackFromPlaylist(playlist.playlistId, idx) }
                             )
+                        } else {
+                            LaunchedEffect(detail.playlistId) {
+                                viewModel.popDetail()
+                            }
                         }
                     }
 
@@ -406,16 +438,31 @@ fun PulseBeatAppRoot(
                                     currentTrack = playerState.currentTrack,
                                     isPlaying = playerState.isPlaying,
                                     likedSongIds = likedSongIds,
+                                    selectedLanguages = userPreferences.selectedLanguages,
+                                    selectedMoods = userPreferences.selectedMoods,
                                     dailyMixes = dailyMixes,
                                     isLoadingDailyMix = isLoadingDailyMix,
+                                    timeOfDayMixes = timeOfDayMixes,
+                                    discoverWeekly = discoverWeekly,
+                                    isLoadingDiscoverWeekly = isLoadingDiscoverWeekly,
+                                    curatedPlaylists = curatedPlaylists,
+                                    artistRadios = artistRadios,
                                     recentSongs = recentSongs,
                                     carousels = discoveryCarousels,
+                                    onToggleLanguageChip = { viewModel.toggleTasteLanguage(it) },
+                                    onToggleMoodChip = { viewModel.toggleTasteMood(it) },
+                                    onOpenTastePicker = { viewModel.setShowTastePickerSheet(true) },
                                     onPlayTrack = { song, q -> viewModel.playTrack(song, q) },
                                     onTogglePlayPause = { viewModel.togglePlayPause() },
                                     onToggleLike = { viewModel.toggleLike(it) },
                                     onOpenShareCard = { viewModel.openShareCardSheet(it) },
                                     onOpenWrappedTab = { viewModel.selectTab(BottomNavTab.WRAPPED) },
                                     onRefreshDailyMixes = { viewModel.refreshDailyMixes(userInitiated = true) },
+                                    onSpinFreshAll = { viewModel.spinFreshRecommendations() },
+                                    onOpenRemotePlaylist = { pl ->
+                                        viewModel.pushDetail(DetailDestination.RemotePlaylist(pl.id, pl.title, pl.artworkUrl))
+                                    },
+                                    onPlayArtistRadio = { radio -> viewModel.playArtistRadio(radio) },
                                     onOpenTrackMenu = { viewModel.openTrackContextMenu(it) }
                                 )
                             }
@@ -483,6 +530,8 @@ fun PulseBeatAppRoot(
                                     activeUserCode = activeAccount?.userId ?: "GUEST",
                                     activeUserName = activeAccount?.displayName ?: "Guest Listener",
                                     stats = listeningStats,
+                                    isMasterAdmin = isMasterAdminActive,
+                                    onOpenMasterAdminConsole = { viewModel.setShowMasterAdminConsole(true) },
                                     onPlayStatSong = { stat ->
                                         val song = viewModel.repository.statEntityToSongTrack(stat)
                                         viewModel.playTrack(song, listOf(song))
@@ -581,8 +630,56 @@ fun PulseBeatAppRoot(
         if (showFeedbackDialog) {
             FeedbackInstagramDialog(
                 activeUserCode = activeAccount?.userId ?: "GUEST",
+                onSubmitToInbox = { category, message ->
+                    viewModel.submitFeedbackReport(category, message)
+                },
                 onShowToast = { viewModel.showToast(it) },
                 onDismiss = { viewModel.setShowFeedbackDialog(false) }
+            )
+        }
+
+        if (showTastePickerSheet) {
+            TastePickerSheet(
+                initialLanguages = userPreferences.selectedLanguages,
+                initialMoods = userPreferences.selectedMoods,
+                onApply = { langs, moods -> viewModel.applyTasteProfile(langs, moods) },
+                onClear = { viewModel.clearTasteProfile() },
+                onDismiss = { viewModel.setShowTastePickerSheet(false) }
+            )
+        }
+
+        if (showMasterAdminConsole) {
+            MasterAdminConsoleSheet(
+                accounts = accounts,
+                allPlaylists = allUsersPlaylists,
+                allLikedSongs = allLikedSongEntities,
+                allListeningStats = allListeningStats,
+                allDownloads = allDownloadedEntities,
+                feedbackReports = allFeedbackReports,
+                cacheSizeBytes = cacheSizeBytes,
+                isOffline = isOffline,
+                onPlayTrack = { song, q -> viewModel.playTrack(song, q) },
+                onPlayStatSong = { stat ->
+                    val song = viewModel.repository.statEntityToSongTrack(stat)
+                    viewModel.playTrack(song, listOf(song))
+                },
+                onOpenUserPlaylistDetail = { playlistId ->
+                    viewModel.pushDetail(DetailDestination.CustomPlaylist(playlistId))
+                },
+                onDeleteUserPlaylist = { playlistId ->
+                    viewModel.deletePlaylist(playlistId)
+                },
+                onUpdateFeedbackStatus = { reportId, status ->
+                    viewModel.updateFeedbackReportStatus(reportId, status)
+                },
+                onDeleteFeedbackReport = { reportId ->
+                    viewModel.deleteFeedbackReport(reportId)
+                },
+                onClearStreamingCache = { viewModel.clearStreamingCache() },
+                onFactoryResetAllData = { viewModel.resetAllAppDataToFresh() },
+                onSignOutOfAdmin = { viewModel.signOutMasterAdmin() },
+                onShowToast = { viewModel.showToast(it) },
+                onDismiss = { viewModel.setShowMasterAdminConsole(false) }
             )
         }
 
@@ -602,6 +699,7 @@ fun PulseBeatAppRoot(
                 onChangePassword = { curPass, newPass ->
                     viewModel.repository.changePassword(activeUserId, curPass, newPass)
                 },
+                onOpenMasterAdminConsole = { viewModel.setShowMasterAdminConsole(true) },
                 onShowToast = { viewModel.showToast(it) },
                 onDismiss = { viewModel.setShowAccountSheet(false) }
             )

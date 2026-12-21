@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -153,6 +154,29 @@ fun PulseBeatBrandIcon(
             .size(size)
             .clip(RoundedCornerShape(10.dp))
     )
+}
+
+@Composable
+fun DivyanshverseMinimalBadge(
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp)
+            .testTag("divyanshverse_minimal_badge"),
+        contentAlignment = Alignment.Center
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.img_divyanshverse_logo),
+            contentDescription = "© 2026 Divyanshverse · Open-Source & Free to Use",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .height(64.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .border(0.5.dp, PbCardBorder, RoundedCornerShape(12.dp))
+        )
+    }
 }
 
 @Composable
@@ -296,7 +320,9 @@ fun PulseBeatTopBar(
     hasDetailBack: Boolean,
     activeAccount: UserAccountEntity?,
     sleepRemainingSeconds: Int,
+    isMasterAdmin: Boolean = false,
     onBackClick: () -> Unit,
+    onOpenMasterAdminConsole: () -> Unit = {},
     onOpenFeedbackDialog: () -> Unit,
     onOpenSoundSheet: () -> Unit,
     onOpenSettingsSheet: () -> Unit,
@@ -371,6 +397,24 @@ fun PulseBeatTopBar(
                             fontSize = 11.sp,
                             color = PbEmerald,
                             fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                if (isMasterAdmin) {
+                    IconButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onOpenMasterAdminConsole()
+                        },
+                        modifier = Modifier
+                            .size(44.dp)
+                            .testTag("top_bar_master_admin_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AdminPanelSettings,
+                            contentDescription = "Master Admin Console",
+                            tint = PbEmerald
                         )
                     }
                 }

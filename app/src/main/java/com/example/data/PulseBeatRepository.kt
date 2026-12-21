@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AudioQualityOption
 import com.example.model.DownloadLink
@@ -35,7 +36,10 @@ data class UserAudioPreferences(
     val crossfadeSeconds: Int = 2,
     val playbackSpeed: Float = 1.0f,
     val audioQuality: AudioQualityOption = AudioQualityOption.HIGH,
-    val autoPlaySimilar: Boolean = true
+    val autoPlaySimilar: Boolean = true,
+    val selectedLanguages: Set<String> = emptySet(),
+    val selectedMoods: Set<String> = emptySet(),
+    val discoveryRotationSalt: Int = 0
 )
 
 @Serializable
@@ -61,6 +65,16 @@ data class PulseBeatBackupPayload(
 )
 
 class PulseBeatRepository(private val context: Context) {
+    companion object {
+        const val MASTER_ADMIN_ID = "ADMIN-BLAZE"
+        const val MASTER_ADMIN_DEFAULT_PASS = "Blaze@2026"
+        private val MASTER_ADMIN_ALIASES = setOf("ADMIN-BLAZE", "MASTER", "NOMERCYBLAZE", "ADMIN")
+
+        fun isMasterAdmin(userId: String?): Boolean {
+            return userId != null && userId.trim().uppercase() in MASTER_ADMIN_ALIASES
+        }
+    }
+
     private val db = PulseBeatDatabase.getInstance(context)
     private val dao = db.dao()
 
@@ -71,6 +85,9 @@ class PulseBeatRepository(private val context: Context) {
     }
 
     private val KEY_ACTIVE_USER = stringPreferencesKey("active_user_id")
+    private val KEY_FRESH_RESET_V3 = booleanPreferencesKey("fresh_reset_v3_done")
+    private val KEY_ADMIN_SALT = stringPreferencesKey("master_admin_salt")
+    private val KEY_ADMIN_HASH = stringPreferencesKey("master_admin_hash")
 
     private fun presetKey(userId: String) = stringPreferencesKey("preset_$userId")
     private fun normKey(userId: String) = booleanPreferencesKey("norm_$userId")
@@ -78,15 +95,22 @@ class PulseBeatRepository(private val context: Context) {
     private fun speedKey(userId: String) = floatPreferencesKey("speed_$userId")
     private fun qualityKey(userId: String) = intPreferencesKey("quality_$userId")
     private fun autoPlayKey(userId: String) = booleanPreferencesKey("autoplay_$userId")
-
-    val defaultSearchChips = listOf(
-        "Trending Hindi",
-        "Blinding Lights",
-        "Lofi Chill",
-        "Arijit Singh"
-    )
+    private fun tasteLanguagesKey(userId: String) = stringSetPreferencesKey("taste_langs_$userId")
+    private fun tasteMoodsKey(userId: String) = stringSetPreferencesKey("taste_moods_$userId")
+    private fun rotationSaltKey(userId: String) = intPreferencesKey("rotation_salt_$userId")
 
     suspend fun ensureGuestAccountInitialized() {
+        // Perform one-time fresh state reset for v3 so no legacy/dummy data or pre-created admin profile remains
+        val prefs = context.dataStore.data.first()
+        if (prefs[KEY_FRESH_RESET_V3] != true) {
+            resetAllAppDataToFresh()
+            context.dataStore.edit {
+                it[KEY_FRESH_RESET_V3] = true
+                it[KEY_ACTIVE_USER] = "GUEST"
+            }
+        }
+
+        // Delete any legacy ADMIN-BLAZE row from user_accounts table so it never shows as a separate profile
         val guest = dao.getAccountByCode("GUEST")
         if (guest == null) {
             dao.upsertAccount(
@@ -96,23 +120,37 @@ class PulseBeatRepository(private val context: Context) {
                     avatarColorHex = "#1DB954"
                 )
             )
-            seedDefaultSearchesForUser("GUEST")
         }
     }
 
-    private suspend fun seedDefaultSearchesForUser(userId: String) {
-        val existing = dao.getSearchHistoryNow(userId)
-        if (existing.isEmpty()) {
-            val baseTime = System.currentTimeMillis()
-            defaultSearchChips.reversed().forEachIndexed { idx, chip ->
-                dao.upsertSearchQuery(
-                    SearchHistoryEntity(
-                        userId = userId,
-                        query = chip,
-                        searchedAt = baseTime + idx * 10L
-                    )
-                )
+    /**
+     * Resets all analytics, playlists, liked songs, recent songs, search history, feedback tickets,
+     * and custom profiles back to a 100% fresh app install state.
+     */
+    suspend fun resetAllAppDataToFresh() = withContext(Dispatchers.IO) {
+        dao.clearAllLikedSongs()
+        dao.clearAllPlaylists()
+        dao.clearAllRecentSongs()
+        dao.clearAllSearchHistory()
+        dao.clearAllListeningStats()
+        dao.clearAllDownloadedSongs()
+        dao.clearAllFeedbackReports()
+        dao.deleteAllCustomAccounts()
+        dao.upsertAccount(
+            UserAccountEntity(
+                userId = "GUEST",
+                displayName = "Guest Listener",
+                avatarColorHex = "#1DB954"
+            )
+        )
+        context.dataStore.edit { prefs ->
+            val keysToRemove = prefs.asMap().keys.filter { key ->
+                key.name != KEY_ADMIN_SALT.name &&
+                    key.name != KEY_ADMIN_HASH.name &&
+                    key.name != KEY_FRESH_RESET_V3.name
             }
+            keysToRemove.forEach { prefs.remove(it) }
+            prefs[KEY_ACTIVE_USER] = "GUEST"
         }
     }
 
@@ -133,7 +171,10 @@ class PulseBeatRepository(private val context: Context) {
                 crossfadeSeconds = (prefs[crossfadeKey(userId)] ?: 2).coerceIn(0, 12),
                 playbackSpeed = prefs[speedKey(userId)] ?: 1.0f,
                 audioQuality = quality,
-                autoPlaySimilar = prefs[autoPlayKey(userId)] ?: true
+                autoPlaySimilar = prefs[autoPlayKey(userId)] ?: true,
+                selectedLanguages = prefs[tasteLanguagesKey(userId)] ?: emptySet(),
+                selectedMoods = prefs[tasteMoodsKey(userId)] ?: emptySet(),
+                discoveryRotationSalt = prefs[rotationSaltKey(userId)] ?: 0
             )
         }
     }
@@ -166,18 +207,58 @@ class PulseBeatRepository(private val context: Context) {
         context.dataStore.edit { it[autoPlayKey(userId)] = enabled }
     }
 
-    // Accounts
+    suspend fun toggleTasteLanguage(userId: String, languageKey: String): Set<String> {
+        var updated: Set<String> = emptySet()
+        context.dataStore.edit { prefs ->
+            val current = prefs[tasteLanguagesKey(userId)] ?: emptySet()
+            updated = if (languageKey in current) current - languageKey else current + languageKey
+            prefs[tasteLanguagesKey(userId)] = updated
+        }
+        return updated
+    }
+
+    suspend fun toggleTasteMood(userId: String, moodKey: String): Set<String> {
+        var updated: Set<String> = emptySet()
+        context.dataStore.edit { prefs ->
+            val current = prefs[tasteMoodsKey(userId)] ?: emptySet()
+            updated = if (moodKey in current) current - moodKey else current + moodKey
+            prefs[tasteMoodsKey(userId)] = updated
+        }
+        return updated
+    }
+
+    suspend fun setTasteProfile(userId: String, languages: Set<String>, moods: Set<String>) {
+        context.dataStore.edit { prefs ->
+            prefs[tasteLanguagesKey(userId)] = languages
+            prefs[tasteMoodsKey(userId)] = moods
+        }
+    }
+
+    suspend fun incrementDiscoveryRotationSalt(userId: String): Int {
+        var next = 0
+        context.dataStore.edit { prefs ->
+            next = (prefs[rotationSaltKey(userId)] ?: 0) + 1
+            prefs[rotationSaltKey(userId)] = next
+        }
+        return next
+    }
+
+    suspend fun getRecentCooldownSongs(userId: String, limit: Int = 60): List<RecentSongEntity> {
+        return dao.getRecentCooldownSongs(userId, limit)
+    }
+
+    // Accounts (Supports unlimited multi-user accounts on the device, 10–50+ profiles)
     fun observeAccounts(): Flow<List<UserAccountEntity>> = dao.observeAccounts()
 
     suspend fun generateUniqueUserCode(): String {
-        repeat(40) {
+        repeat(100) {
             val num = Random.nextInt(1000, 10000)
             val candidate = "PB-$num"
             if (dao.getAccountByCode(candidate) == null) {
                 return candidate
             }
         }
-        return "PB-${Random.nextInt(1000, 9999)}"
+        return "PB-${Random.nextInt(10000, 99999)}"
     }
 
     suspend fun createAccount(
@@ -195,8 +276,8 @@ class PulseBeatRepository(private val context: Context) {
         }
         val codeToUse = if (!customCode.isNullOrBlank()) {
             val cleaned = customCode.trim().uppercase()
-            if (cleaned == "GUEST") {
-                return Result.failure(IllegalArgumentException("GUEST is a reserved code"))
+            if (cleaned == "GUEST" || cleaned in MASTER_ADMIN_ALIASES) {
+                return Result.failure(IllegalArgumentException("$cleaned is a reserved code"))
             }
             if (cleaned.length < 3) {
                 return Result.failure(IllegalArgumentException("Custom code must be at least 3 characters"))
@@ -219,24 +300,57 @@ class PulseBeatRepository(private val context: Context) {
             passwordHash = hash
         )
         dao.upsertAccount(entity)
-        seedDefaultSearchesForUser(codeToUse)
         setActiveUser(codeToUse)
         return Result.success(entity)
     }
 
+    private suspend fun verifyMasterAdminPassword(password: String): Boolean {
+        val prefs = context.dataStore.data.first()
+        val customSalt = prefs[KEY_ADMIN_SALT]
+        val customHash = prefs[KEY_ADMIN_HASH]
+        return if (!customSalt.isNullOrBlank() && !customHash.isNullOrBlank()) {
+            AuthCrypto.verifyPasswordConstantTime(password, customSalt, customHash)
+        } else {
+            password == MASTER_ADMIN_DEFAULT_PASS
+        }
+    }
+
+    /**
+     * Standard Sign-In flow:
+     * - Regular users sign in with their PB-XXXX code + password.
+     * - Entering the Master Admin ID (`ADMIN-BLAZE` / `NOMERCYBLAZE` / `MASTER`) + password (`Blaze@2026`)
+     *   in this exact same Sign-In form logs directly into Master Admin mode without creating a separate
+     *   visible profile card in the public Profiles list.
+     */
     suspend fun signInWithCode(code: String, password: String): Result<UserAccountEntity> {
-        val cleaned = code.trim().uppercase()
-        if (cleaned == "GUEST") {
+        val rawCleaned = code.trim().uppercase()
+        if (rawCleaned == "GUEST") {
             ensureGuestAccountInitialized()
             val guest = dao.getAccountByCode("GUEST")!!
             setActiveUser("GUEST")
             return Result.success(guest)
         }
-        val account = dao.getAccountByCode(cleaned)
+
+        // Stealth Master Admin login through the standard Sign-In screen
+        if (rawCleaned in MASTER_ADMIN_ALIASES) {
+            if (!verifyMasterAdminPassword(password)) {
+                return Result.failure(IllegalArgumentException("Invalid password for $rawCleaned"))
+            }
+            setActiveUser(MASTER_ADMIN_ID)
+            return Result.success(
+                UserAccountEntity(
+                    userId = MASTER_ADMIN_ID,
+                    displayName = "Admin (@nomercyblaze)",
+                    avatarColorHex = "#1DB954"
+                )
+            )
+        }
+
+        val account = dao.getAccountByCode(rawCleaned)
             ?: return Result.failure(IllegalArgumentException("Account code not found"))
         val valid = AuthCrypto.verifyPasswordConstantTime(password, account.passwordSalt, account.passwordHash)
         if (!valid) {
-            return Result.failure(IllegalArgumentException("Invalid password for $cleaned"))
+            return Result.failure(IllegalArgumentException("Invalid password for $rawCleaned"))
         }
         setActiveUser(account.userId)
         return Result.success(account)
@@ -249,6 +363,19 @@ class PulseBeatRepository(private val context: Context) {
         if (newPass.length < 4) {
             return Result.failure(IllegalArgumentException("New password must be at least 4 characters"))
         }
+        if (isMasterAdmin(userId)) {
+            if (!verifyMasterAdminPassword(currentPass)) {
+                return Result.failure(IllegalArgumentException("Current password is incorrect"))
+            }
+            val newSalt = AuthCrypto.generateSaltBase64()
+            val newHash = AuthCrypto.hashPassword(newPass, newSalt)
+            context.dataStore.edit {
+                it[KEY_ADMIN_SALT] = newSalt
+                it[KEY_ADMIN_HASH] = newHash
+            }
+            return Result.success(Unit)
+        }
+
         val account = dao.getAccountByCode(userId)
             ?: return Result.failure(IllegalArgumentException("Account not found"))
         if (!AuthCrypto.verifyPasswordConstantTime(currentPass, account.passwordSalt, account.passwordHash)) {
@@ -265,6 +392,10 @@ class PulseBeatRepository(private val context: Context) {
         return dao.observeLikedSongs(userId).map { list ->
             list.map { it.toSongTrack() }
         }
+    }
+
+    fun observeAllLikedSongEntities(): Flow<List<LikedSongEntity>> {
+        return dao.observeAllLikedSongs()
     }
 
     suspend fun toggleLikeSong(userId: String, song: SongTrack): Boolean {
@@ -315,22 +446,30 @@ class PulseBeatRepository(private val context: Context) {
     // Playlists
     fun observePlaylists(userId: String): Flow<List<CustomPlaylistModel>> {
         return dao.observePlaylists(userId).map { list ->
-            list.map { entity ->
-                val tracks = try {
-                    json.decodeFromString<List<SongTrack>>(entity.songsJson)
-                } catch (_: Exception) {
-                    emptyList()
-                }
-                CustomPlaylistModel(
-                    playlistId = entity.playlistId,
-                    userId = entity.userId,
-                    name = entity.name,
-                    songs = tracks,
-                    createdAt = entity.createdAt,
-                    updatedAt = entity.updatedAt
-                )
-            }
+            list.map { entity -> entity.toCustomPlaylistModel() }
         }
+    }
+
+    fun observeAllUsersPlaylists(): Flow<List<CustomPlaylistModel>> {
+        return dao.observeAllPlaylists().map { list ->
+            list.map { entity -> entity.toCustomPlaylistModel() }
+        }
+    }
+
+    private fun PlaylistEntity.toCustomPlaylistModel(): CustomPlaylistModel {
+        val tracks = try {
+            json.decodeFromString<List<SongTrack>>(songsJson)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return CustomPlaylistModel(
+            playlistId = playlistId,
+            userId = userId,
+            name = name,
+            songs = tracks,
+            createdAt = createdAt,
+            updatedAt = updatedAt
+        )
     }
 
     suspend fun createPlaylist(userId: String, name: String, initialSong: SongTrack? = null): CustomPlaylistModel {
@@ -350,18 +489,30 @@ class PulseBeatRepository(private val context: Context) {
         return CustomPlaylistModel(id, userId, cleaned, initialList, now, now)
     }
 
+    private suspend fun resolvePlaylistForUserOrAdmin(userId: String, playlistId: String): PlaylistEntity? {
+        return if (isMasterAdmin(userId)) {
+            dao.getAnyPlaylistById(playlistId)
+        } else {
+            dao.getPlaylistById(userId, playlistId)
+        }
+    }
+
     suspend fun renamePlaylist(userId: String, playlistId: String, newName: String) {
-        val entity = dao.getPlaylistById(userId, playlistId) ?: return
+        val entity = resolvePlaylistForUserOrAdmin(userId, playlistId) ?: return
         val cleaned = newName.trim().ifBlank { entity.name }
         dao.updatePlaylist(entity.copy(name = cleaned, updatedAt = System.currentTimeMillis()))
     }
 
     suspend fun deletePlaylist(userId: String, playlistId: String) {
-        dao.deletePlaylist(userId, playlistId)
+        if (isMasterAdmin(userId)) {
+            dao.deleteAnyPlaylistById(playlistId)
+        } else {
+            dao.deletePlaylist(userId, playlistId)
+        }
     }
 
     suspend fun checkDuplicateInPlaylist(userId: String, playlistId: String, song: SongTrack): Boolean {
-        val entity = dao.getPlaylistById(userId, playlistId) ?: return false
+        val entity = resolvePlaylistForUserOrAdmin(userId, playlistId) ?: return false
         val songs = try {
             json.decodeFromString<List<SongTrack>>(entity.songsJson)
         } catch (_: Exception) {
@@ -374,7 +525,7 @@ class PulseBeatRepository(private val context: Context) {
     }
 
     suspend fun addSongToPlaylist(userId: String, playlistId: String, song: SongTrack) {
-        val entity = dao.getPlaylistById(userId, playlistId) ?: return
+        val entity = resolvePlaylistForUserOrAdmin(userId, playlistId) ?: return
         val songs = try {
             json.decodeFromString<List<SongTrack>>(entity.songsJson).toMutableList()
         } catch (_: Exception) {
@@ -390,7 +541,7 @@ class PulseBeatRepository(private val context: Context) {
     }
 
     suspend fun removeSongFromPlaylist(userId: String, playlistId: String, index: Int) {
-        val entity = dao.getPlaylistById(userId, playlistId) ?: return
+        val entity = resolvePlaylistForUserOrAdmin(userId, playlistId) ?: return
         val songs = try {
             json.decodeFromString<List<SongTrack>>(entity.songsJson).toMutableList()
         } catch (_: Exception) {
@@ -408,7 +559,7 @@ class PulseBeatRepository(private val context: Context) {
     }
 
     suspend fun moveSongInPlaylist(userId: String, playlistId: String, fromIndex: Int, toIndex: Int) {
-        val entity = dao.getPlaylistById(userId, playlistId) ?: return
+        val entity = resolvePlaylistForUserOrAdmin(userId, playlistId) ?: return
         val songs = try {
             json.decodeFromString<List<SongTrack>>(entity.songsJson).toMutableList()
         } catch (_: Exception) {
@@ -426,9 +577,13 @@ class PulseBeatRepository(private val context: Context) {
         }
     }
 
-    // Listening Stats (Wrapped)
+    // Listening Stats (Wrapped & Global Analytics)
     fun observeListeningStats(userId: String): Flow<List<ListeningStatsEntity>> {
         return dao.observeListeningStats(userId)
+    }
+
+    fun observeAllListeningStats(): Flow<List<ListeningStatsEntity>> {
+        return dao.observeAllListeningStats()
     }
 
     suspend fun recordListeningSession(userId: String, song: SongTrack, listenedSeconds: Int) {
@@ -458,6 +613,10 @@ class PulseBeatRepository(private val context: Context) {
     // Offline Downloads
     fun observeDownloadedSongs(userId: String): Flow<List<DownloadedSongEntity>> {
         return dao.observeDownloadedSongs(userId)
+    }
+
+    fun observeAllDownloadedSongs(): Flow<List<DownloadedSongEntity>> {
+        return dao.observeAllDownloadedSongs()
     }
 
     suspend fun getOfflineFileForSong(songId: String): File? {
@@ -494,6 +653,38 @@ class PulseBeatRepository(private val context: Context) {
         if (file.exists()) {
             file.delete()
         }
+    }
+
+    // Feedback Reports (Master Admin Inbox)
+    fun observeAllFeedbackReports(): Flow<List<FeedbackReportEntity>> {
+        return dao.observeAllFeedbackReports()
+    }
+
+    suspend fun submitFeedbackReport(
+        userId: String,
+        userName: String,
+        category: String,
+        message: String
+    ) {
+        val cleanMsg = message.trim()
+        if (cleanMsg.isBlank()) return
+        dao.insertFeedbackReport(
+            FeedbackReportEntity(
+                userId = userId,
+                userName = userName,
+                category = category,
+                message = cleanMsg,
+                status = "OPEN"
+            )
+        )
+    }
+
+    suspend fun updateFeedbackReportStatus(reportId: Long, newStatus: String) {
+        dao.updateFeedbackStatus(reportId, newStatus)
+    }
+
+    suspend fun deleteFeedbackReport(reportId: Long) {
+        dao.deleteFeedbackReport(reportId)
     }
 
     // Backup & Restore JSON

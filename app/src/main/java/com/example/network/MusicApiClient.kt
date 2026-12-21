@@ -22,6 +22,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import okhttp3.Cache
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -64,10 +66,17 @@ class MusicApiClient(context: Context) {
 
     private val httpCacheDir = File(context.cacheDir, "pulsebeat_http_cache")
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4000, TimeUnit.MILLISECONDS)
-        .readTimeout(4000, TimeUnit.MILLISECONDS)
-        .writeTimeout(4000, TimeUnit.MILLISECONDS)
-        .cache(Cache(httpCacheDir, 10L * 1024L * 1024L)) // 10MB HTTP disk cache
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            }
+        )
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .connectTimeout(5000, TimeUnit.MILLISECONDS)
+        .readTimeout(6000, TimeUnit.MILLISECONDS)
+        .writeTimeout(5000, TimeUnit.MILLISECONDS)
+        .cache(Cache(httpCacheDir, 15L * 1024L * 1024L)) // 15MB HTTP disk cache
         .retryOnConnectionFailure(true)
         .build()
 

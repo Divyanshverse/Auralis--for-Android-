@@ -72,9 +72,10 @@ object PulseBeatPlayerManager {
     private var codecRecoveryAttempts = 0
     private var crossfadeTriggerLock = false
 
-    // Callbacks back to ViewModel for Wrapped stats, auto-queue, and end-of-track sleep timer
+    // Callbacks back to ViewModel for Wrapped stats, auto-queue, early skips, and end-of-track sleep timer
     var onGenuineListeningMilestone: ((SongTrack, Int) -> Unit)? = null
     var onQueueNearEnd: ((SongTrack) -> Unit)? = null
+    var onTrackSkippedEarly: ((SongTrack) -> Unit)? = null
     var onTrackEndedForSleepTimer: (() -> Boolean)? = null
     var resolveOfflineFileCallback: ((String) -> File?)? = null
 
@@ -559,6 +560,10 @@ object PulseBeatPlayerManager {
         }
         val st = _state.value
         if (st.queue.isEmpty()) return
+        val departingTrack = st.currentTrack
+        if (departingTrack != null && accumulatedRealListeningMs in 500L..14_999L) {
+            onTrackSkippedEarly?.invoke(departingTrack)
+        }
         val nextIdx = when {
             st.shuffleEnabled && st.queue.size > 1 -> {
                 val candidates = st.queue.indices.filter { it != st.currentIndex }

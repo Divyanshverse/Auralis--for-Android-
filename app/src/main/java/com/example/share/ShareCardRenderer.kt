@@ -233,7 +233,7 @@ object ShareCardRenderer {
     private suspend fun loadArtworkBitmap(context: Context, url: String): Bitmap? {
         if (url.isBlank()) return null
         return try {
-            val loader = ImageLoader(context)
+            val loader = coil.Coil.imageLoader(context)
             val req = ImageRequest.Builder(context)
                 .data(url)
                 .allowHardware(false)

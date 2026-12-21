@@ -116,10 +116,22 @@ data class DownloadedSongEntity(
     val downloadedAt: Long = System.currentTimeMillis()
 )
 
+@Serializable
+@Entity(tableName = "feedback_reports")
+data class FeedbackReportEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val userId: String,
+    val userName: String,
+    val category: String, // "Bug Report", "Suggestion", "Song / Audio Issue", "General Feedback"
+    val message: String,
+    val status: String = "OPEN", // "OPEN", "IN_PROGRESS", "RESOLVED"
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface PulseBeatDao {
-    // Accounts
-    @Query("SELECT * FROM user_accounts ORDER BY CASE WHEN userId = 'GUEST' THEN 0 ELSE 1 END, createdAt ASC")
+    // Accounts (Excludes ADMIN-BLAZE so Master Admin never appears as a separate public profile)
+    @Query("SELECT * FROM user_accounts WHERE UPPER(userId) != 'ADMIN-BLAZE' ORDER BY CASE WHEN userId = 'GUEST' THEN 0 ELSE 1 END, createdAt ASC")
     fun observeAccounts(): Flow<List<UserAccountEntity>>
 
     @Query("SELECT * FROM user_accounts WHERE UPPER(userId) = UPPER(:code) LIMIT 1")
@@ -128,9 +140,15 @@ interface PulseBeatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAccount(account: UserAccountEntity)
 
+    @Query("DELETE FROM user_accounts WHERE UPPER(userId) != 'GUEST'")
+    suspend fun deleteAllCustomAccounts()
+
     // Liked Songs
     @Query("SELECT * FROM liked_songs WHERE userId = :userId ORDER BY likedAt DESC")
     fun observeLikedSongs(userId: String): Flow<List<LikedSongEntity>>
+
+    @Query("SELECT * FROM liked_songs ORDER BY likedAt DESC")
+    fun observeAllLikedSongs(): Flow<List<LikedSongEntity>>
 
     @Query("SELECT * FROM liked_songs WHERE userId = :userId ORDER BY likedAt DESC")
     suspend fun getLikedSongsNow(userId: String): List<LikedSongEntity>
@@ -141,15 +159,24 @@ interface PulseBeatDao {
     @Query("DELETE FROM liked_songs WHERE userId = :userId AND songId = :songId")
     suspend fun deleteLikedSong(userId: String, songId: String)
 
+    @Query("DELETE FROM liked_songs")
+    suspend fun clearAllLikedSongs()
+
     // Playlists
     @Query("SELECT * FROM playlists WHERE userId = :userId ORDER BY updatedAt DESC")
     fun observePlaylists(userId: String): Flow<List<PlaylistEntity>>
+
+    @Query("SELECT * FROM playlists ORDER BY updatedAt DESC")
+    fun observeAllPlaylists(): Flow<List<PlaylistEntity>>
 
     @Query("SELECT * FROM playlists WHERE userId = :userId ORDER BY updatedAt DESC")
     suspend fun getPlaylistsNow(userId: String): List<PlaylistEntity>
 
     @Query("SELECT * FROM playlists WHERE playlistId = :playlistId AND userId = :userId LIMIT 1")
     suspend fun getPlaylistById(userId: String, playlistId: String): PlaylistEntity?
+
+    @Query("SELECT * FROM playlists WHERE playlistId = :playlistId LIMIT 1")
+    suspend fun getAnyPlaylistById(playlistId: String): PlaylistEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPlaylist(playlist: PlaylistEntity)
@@ -160,6 +187,12 @@ interface PulseBeatDao {
     @Query("DELETE FROM playlists WHERE playlistId = :playlistId AND userId = :userId")
     suspend fun deletePlaylist(userId: String, playlistId: String)
 
+    @Query("DELETE FROM playlists WHERE playlistId = :playlistId")
+    suspend fun deleteAnyPlaylistById(playlistId: String)
+
+    @Query("DELETE FROM playlists")
+    suspend fun clearAllPlaylists()
+
     // Recent Songs
     @Query("SELECT * FROM recent_songs WHERE userId = :userId ORDER BY playedAt DESC LIMIT 30")
     fun observeRecentSongs(userId: String): Flow<List<RecentSongEntity>>
@@ -167,8 +200,14 @@ interface PulseBeatDao {
     @Query("SELECT * FROM recent_songs WHERE userId = :userId ORDER BY playedAt DESC LIMIT 30")
     suspend fun getRecentSongsNow(userId: String): List<RecentSongEntity>
 
+    @Query("SELECT * FROM recent_songs WHERE userId = :userId ORDER BY playedAt DESC LIMIT :limit")
+    suspend fun getRecentCooldownSongs(userId: String, limit: Int = 60): List<RecentSongEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRecentSong(song: RecentSongEntity)
+
+    @Query("DELETE FROM recent_songs")
+    suspend fun clearAllRecentSongs()
 
     // Search History
     @Query("SELECT * FROM search_history WHERE userId = :userId ORDER BY searchedAt DESC LIMIT 12")
@@ -186,9 +225,15 @@ interface PulseBeatDao {
     @Query("DELETE FROM search_history WHERE userId = :userId")
     suspend fun clearSearchHistory(userId: String)
 
+    @Query("DELETE FROM search_history")
+    suspend fun clearAllSearchHistory()
+
     // Listening Stats
     @Query("SELECT * FROM listening_stats WHERE userId = :userId ORDER BY recordedAt DESC")
     fun observeListeningStats(userId: String): Flow<List<ListeningStatsEntity>>
+
+    @Query("SELECT * FROM listening_stats ORDER BY recordedAt DESC")
+    fun observeAllListeningStats(): Flow<List<ListeningStatsEntity>>
 
     @Query("SELECT * FROM listening_stats WHERE userId = :userId ORDER BY recordedAt DESC")
     suspend fun getListeningStatsNow(userId: String): List<ListeningStatsEntity>
@@ -196,9 +241,15 @@ interface PulseBeatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertListeningStat(stat: ListeningStatsEntity)
 
+    @Query("DELETE FROM listening_stats")
+    suspend fun clearAllListeningStats()
+
     // Downloaded Songs
     @Query("SELECT * FROM downloaded_songs WHERE userId = :userId ORDER BY downloadedAt DESC")
     fun observeDownloadedSongs(userId: String): Flow<List<DownloadedSongEntity>>
+
+    @Query("SELECT * FROM downloaded_songs ORDER BY downloadedAt DESC")
+    fun observeAllDownloadedSongs(): Flow<List<DownloadedSongEntity>>
 
     @Query("SELECT * FROM downloaded_songs WHERE userId = :userId ORDER BY downloadedAt DESC")
     suspend fun getDownloadedSongsNow(userId: String): List<DownloadedSongEntity>
@@ -211,6 +262,28 @@ interface PulseBeatDao {
 
     @Query("DELETE FROM downloaded_songs WHERE userId = :userId AND songId = :songId")
     suspend fun deleteDownloadedSong(userId: String, songId: String)
+
+    @Query("DELETE FROM downloaded_songs")
+    suspend fun clearAllDownloadedSongs()
+
+    // Feedback Reports (Master Admin Inbox)
+    @Query("SELECT * FROM feedback_reports ORDER BY createdAt DESC")
+    fun observeAllFeedbackReports(): Flow<List<FeedbackReportEntity>>
+
+    @Query("SELECT COUNT(*) FROM feedback_reports")
+    suspend fun getFeedbackReportsCount(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertFeedbackReport(report: FeedbackReportEntity)
+
+    @Query("UPDATE feedback_reports SET status = :status WHERE id = :reportId")
+    suspend fun updateFeedbackStatus(reportId: Long, status: String)
+
+    @Query("DELETE FROM feedback_reports WHERE id = :reportId")
+    suspend fun deleteFeedbackReport(reportId: Long)
+
+    @Query("DELETE FROM feedback_reports")
+    suspend fun clearAllFeedbackReports()
 }
 
 @Database(
@@ -221,9 +294,10 @@ interface PulseBeatDao {
         RecentSongEntity::class,
         SearchHistoryEntity::class,
         ListeningStatsEntity::class,
-        DownloadedSongEntity::class
+        DownloadedSongEntity::class,
+        FeedbackReportEntity::class
     ],
-    version = 1,
+    version = 3,
     exportSchema = false
 )
 abstract class PulseBeatDatabase : RoomDatabase() {

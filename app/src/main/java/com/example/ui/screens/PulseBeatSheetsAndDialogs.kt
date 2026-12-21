@@ -90,6 +90,7 @@ import com.example.model.SongTrack
 import com.example.model.SoundPreset
 import com.example.share.ShareCardRenderer
 import com.example.ui.components.ArtworkWithFallback
+import com.example.ui.components.DivyanshverseMinimalBadge
 import com.example.ui.components.springPressClickable
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.PbAvatarColors
@@ -559,7 +560,11 @@ fun SettingsBottomSheet(
                 )
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            DivyanshverseMinimalBadge()
+
+            Spacer(modifier = Modifier.height(20.dp))
         }
     }
 }
@@ -568,6 +573,7 @@ fun SettingsBottomSheet(
 @Composable
 fun FeedbackInstagramDialog(
     activeUserCode: String,
+    onSubmitToInbox: (String, String) -> Unit = { _, _ -> },
     onShowToast: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -672,13 +678,14 @@ fun FeedbackInstagramDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Primary Action: Copy message & open @nomercyblaze Instagram DM
+                // Primary Action: Save to Master Admin Inbox AND open @nomercyblaze Instagram DM
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(50))
                         .background(PbEmerald)
                         .springPressClickable {
+                            onSubmitToInbox(selectedCategory, feedbackText)
                             openInstagramDmForNomercyblaze(
                                 context = context,
                                 category = selectedCategory,
@@ -705,6 +712,32 @@ fun FeedbackInstagramDialog(
                         style = MaterialTheme.typography.labelLarge,
                         color = PbTextOnEmerald,
                         fontWeight = FontWeight.ExtraBold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Secondary Action: Save directly to In-App Master Admin Inbox
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(50))
+                        .background(PbInteractiveSurface)
+                        .border(1.dp, PbCardBorder, RoundedCornerShape(50))
+                        .springPressClickable {
+                            onSubmitToInbox(selectedCategory, feedbackText)
+                            onShowToast("Feedback saved to Master Admin Inbox!")
+                            onDismiss()
+                        }
+                        .padding(vertical = 11.dp)
+                        .testTag("save_feedback_inbox_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Submit to In-App Admin Inbox",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = PbTextPrimary,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -791,6 +824,7 @@ fun AccountSwitcherSheet(
     onSignInWithCode: suspend (String, String) -> Result<UserAccountEntity>,
     onCreateAccount: suspend (String, String, String, String?) -> Result<UserAccountEntity>,
     onChangePassword: suspend (String, String) -> Result<Unit>,
+    onOpenMasterAdminConsole: () -> Unit = {},
     onShowToast: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -833,6 +867,30 @@ fun AccountSwitcherSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = PbTextMuted
             )
+
+            if (com.example.data.PulseBeatRepository.isMasterAdmin(activeUserId)) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PbEmerald)
+                        .springPressClickable {
+                            onDismiss()
+                            onOpenMasterAdminConsole()
+                        }
+                        .padding(vertical = 12.dp)
+                        .testTag("account_sheet_open_admin_console"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Open Master Admin Console (ADMIN-BLAZE)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = PbTextOnEmerald,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -991,6 +1049,9 @@ fun AccountSwitcherSheet(
                                     res.onSuccess { acc ->
                                         onShowToast("Welcome back, ${acc.displayName} (${acc.userId})")
                                         onDismiss()
+                                        if (com.example.data.PulseBeatRepository.isMasterAdmin(acc.userId)) {
+                                            onOpenMasterAdminConsole()
+                                        }
                                     }.onFailure { err ->
                                         statusError = err.message ?: "Sign in failed"
                                     }

@@ -10,24 +10,32 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.CustomPlaylistModel
 import com.example.data.DownloadedSongEntity
+import com.example.data.FeedbackReportEntity
+import com.example.data.LikedSongEntity
 import com.example.data.ListeningStatsEntity
 import com.example.data.PulseBeatRepository
 import com.example.data.UserAccountEntity
 import com.example.data.UserAudioPreferences
 import com.example.model.AlbumSummary
+import com.example.model.ArtistRadioData
 import com.example.model.ArtistSummary
 import com.example.model.AudioQualityOption
 import com.example.model.DailyMixCardData
+import com.example.model.DiscoverWeeklyData
+import com.example.model.DiscoveryLanguage
+import com.example.model.DiscoveryMood
 import com.example.model.LyricsResult
 import com.example.model.PlaylistSummary
 import com.example.model.SleepTimerOption
 import com.example.model.SongTrack
 import com.example.model.SoundPreset
+import com.example.model.TimeOfDayMixData
 import com.example.network.MusicApiClient
 import com.example.network.SearchAllResults
 import com.example.player.AudioCacheSingleton
 import com.example.player.PlayerPlaybackState
 import com.example.player.PulseBeatPlayerManager
+import com.example.recommendation.AuralisRecommendationEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -126,6 +134,12 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
     private val _showFeedbackDialog = MutableStateFlow(false)
     val showFeedbackDialog: StateFlow<Boolean> = _showFeedbackDialog.asStateFlow()
 
+    private val _showMasterAdminConsole = MutableStateFlow(false)
+    val showMasterAdminConsole: StateFlow<Boolean> = _showMasterAdminConsole.asStateFlow()
+
+    private val _showTastePickerSheet = MutableStateFlow(false)
+    val showTastePickerSheet: StateFlow<Boolean> = _showTastePickerSheet.asStateFlow()
+
     private val _shareSheetTrack = MutableStateFlow<SongTrack?>(null)
     val shareSheetTrack: StateFlow<SongTrack?> = _shareSheetTrack.asStateFlow()
 
@@ -188,19 +202,28 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         .flatMapLatest { repository.observeDownloadedSongs(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    // Global Master Admin Data Flows (All Users)
+    val allUsersPlaylists: StateFlow<List<CustomPlaylistModel>> = repository.observeAllUsersPlaylists()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val allLikedSongEntities: StateFlow<List<LikedSongEntity>> = repository.observeAllLikedSongEntities()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val allListeningStats: StateFlow<List<ListeningStatsEntity>> = repository.observeAllListeningStats()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val allDownloadedEntities: StateFlow<List<DownloadedSongEntity>> = repository.observeAllDownloadedSongs()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val allFeedbackReports: StateFlow<List<FeedbackReportEntity>> = repository.observeAllFeedbackReports()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     // Downloading IDs in progress
     private val _downloadingSongIds = MutableStateFlow<Set<String>>(emptySet())
     val downloadingSongIds: StateFlow<Set<String>> = _downloadingSongIds.asStateFlow()
 
-    // Home Discovery & Daily Mix
-    private val _discoveryCarousels = MutableStateFlow(
-        listOf(
-            DiscoveryCarousel("hindi", "Trending Hindi Charts", "Bollywood & Indie chartbusters", "Trending Hindi Songs 2025"),
-            DiscoveryCarousel("global", "Top Global & English Hits", "Pop, Synthwave & International essentials", "Top English Pop Hits"),
-            DiscoveryCarousel("lofi", "Late Night Lofi & Study Beats", "Warm vinyl textures & deep focus grooves", "Late Night Lofi Chill Beats"),
-            DiscoveryCarousel("soul", "Soulful Melodies & Classics", "Timeless acoustic & romantic ballads", "Arijit Singh Soulful Classics")
-        )
-    )
+    // Home Discovery, Blends, Time-of-Day, Discover Weekly, Playlists & Artist Radios
+    private val _discoveryCarousels = MutableStateFlow<List<DiscoveryCarousel>>(emptyList())
     val discoveryCarousels: StateFlow<List<DiscoveryCarousel>> = _discoveryCarousels.asStateFlow()
 
     private val _dailyMixes = MutableStateFlow<List<DailyMixCardData>>(emptyList())
@@ -208,6 +231,25 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _isLoadingDailyMix = MutableStateFlow(false)
     val isLoadingDailyMix: StateFlow<Boolean> = _isLoadingDailyMix.asStateFlow()
+
+    private val _timeOfDayMixes = MutableStateFlow<List<TimeOfDayMixData>>(emptyList())
+    val timeOfDayMixes: StateFlow<List<TimeOfDayMixData>> = _timeOfDayMixes.asStateFlow()
+
+    private val _discoverWeekly = MutableStateFlow<DiscoverWeeklyData?>(null)
+    val discoverWeekly: StateFlow<DiscoverWeeklyData?> = _discoverWeekly.asStateFlow()
+
+    private val _isLoadingDiscoverWeekly = MutableStateFlow(false)
+    val isLoadingDiscoverWeekly: StateFlow<Boolean> = _isLoadingDiscoverWeekly.asStateFlow()
+
+    private val _curatedPlaylists = MutableStateFlow<List<PlaylistSummary>>(emptyList())
+    val curatedPlaylists: StateFlow<List<PlaylistSummary>> = _curatedPlaylists.asStateFlow()
+
+    private val _artistRadios = MutableStateFlow<List<ArtistRadioData>>(emptyList())
+    val artistRadios: StateFlow<List<ArtistRadioData>> = _artistRadios.asStateFlow()
+
+    private val earlySkippedIds = MutableStateFlow<Set<String>>(emptySet())
+    private var discoveryJob: Job? = null
+    private var lastLoadedUserId: String? = null
 
     // Search State & Per-Tab Pagination
     private val _searchQuery = MutableStateFlow("")
@@ -303,12 +345,53 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
+        PulseBeatPlayerManager.onTrackSkippedEarly = { skippedTrack ->
+            earlySkippedIds.value = (earlySkippedIds.value + skippedTrack.id).toList().takeLast(100).toSet()
+        }
+
         PulseBeatPlayerManager.onQueueNearEnd = { currentTrack ->
             if (userPreferences.value.autoPlaySimilar && !currentTrack.isLocal) {
                 viewModelScope.launch {
-                    val suggestions = apiClient.getSongSuggestions(currentTrack.id, currentTrack.artist)
-                    if (suggestions.isNotEmpty()) {
-                        PulseBeatPlayerManager.appendToQueue(suggestions.take(12))
+                    val uid = activeUserId.value
+                    val currentQueue = playerState.value.queue
+                    val existingIds = currentQueue.map { it.id }.toSet()
+                    val cooldownRecent = withContext(Dispatchers.IO) {
+                        repository.getRecentCooldownSongs(uid, 60)
+                    }
+                    val cooldownIds = AuralisRecommendationEngine.buildCooldownIds(
+                        recentEntities = cooldownRecent,
+                        earlySkippedIds = earlySkippedIds.value
+                    )
+
+                    // Gather suggestions from current track + up to 2 distinct artists in recent queue
+                    val extraSeedTracks = currentQueue.takeLast(8)
+                        .filter { it.id != currentTrack.id && !it.isLocal }
+                        .distinctBy { AuralisRecommendationEngine.normalizeArtist(it.artist).lowercase() }
+                        .take(2)
+
+                    val rawCandidates = coroutineScope {
+                        val mainDef = async { apiClient.getSongSuggestions(currentTrack.id, currentTrack.artist) }
+                        val extraDefs = extraSeedTracks.map { seed ->
+                            async { apiClient.getSongSuggestions(seed.id, seed.artist) }
+                        }
+                        val all = mutableListOf<SongTrack>()
+                        all.addAll(mainDef.await())
+                        extraDefs.forEach { all.addAll(it.await()) }
+                        all
+                    }
+
+                    val prefs = userPreferences.value
+                    val seed = AuralisRecommendationEngine.dailySeed(prefs.discoveryRotationSalt) + currentQueue.size
+                    val smartBatch = AuralisRecommendationEngine.interleaveAndDedupe(
+                        tracks = rawCandidates,
+                        cooldownIds = cooldownIds,
+                        earlySkippedIds = earlySkippedIds.value,
+                        seed = seed,
+                        maxResults = 15,
+                        excludeIds = existingIds
+                    )
+                    if (smartBatch.isNotEmpty()) {
+                        PulseBeatPlayerManager.appendToQueue(smartBatch)
                     }
                 }
             }
@@ -377,6 +460,15 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
                 PulseBeatPlayerManager.applyCrossfadeSeconds(prefs.crossfadeSeconds)
                 PulseBeatPlayerManager.applyPlaybackSpeed(prefs.playbackSpeed)
                 PulseBeatPlayerManager.applyAudioQualityAndReloadIfPlaying(prefs.audioQuality.kbps)
+            }
+        }
+        viewModelScope.launch {
+            activeUserId.collectLatest { uid ->
+                if (lastLoadedUserId != null && lastLoadedUserId != uid) {
+                    earlySkippedIds.value = emptySet()
+                    loadInitialDiscoveryAndMixes(forceRefresh = false)
+                }
+                lastLoadedUserId = uid
             }
         }
     }
@@ -529,61 +621,257 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun loadInitialDiscoveryAndMixes(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+        discoveryJob?.cancel()
+        discoveryJob = viewModelScope.launch {
             if (forceRefresh) {
                 apiClient.clearMemoryAndHttpCache()
             }
-            val currentList = _discoveryCarousels.value
-            currentList.forEachIndexed { index, carousel ->
+            val uid = activeUserId.value
+            val prefs = userPreferences.value
+            val stats = listeningStats.value
+            val liked = likedSongs.value
+            val recent = recentSongs.value
+            val cooldownRecent = withContext(Dispatchers.IO) { repository.getRecentCooldownSongs(uid, 60) }
+            val cooldownIds = AuralisRecommendationEngine.buildCooldownIds(cooldownRecent, earlySkippedIds.value)
+            val seed = AuralisRecommendationEngine.dailySeed(prefs.discoveryRotationSalt)
+
+            // 1. Plan & launch rotating Mood & Activity shelves
+            val shelfSpecs = AuralisRecommendationEngine.planMoodActivityShelves(
+                selectedLanguages = prefs.selectedLanguages,
+                selectedMoods = prefs.selectedMoods,
+                seed = seed
+            )
+            _discoveryCarousels.value = shelfSpecs.map { spec ->
+                DiscoveryCarousel(spec.id, spec.title, spec.subtitle, spec.query, isLoading = true)
+            }
+            shelfSpecs.forEachIndexed { index, spec ->
                 launch {
-                    val fetched = apiClient.searchSongs(carousel.query, limit = 25)
+                    val pageRes = apiClient.searchSongsPaginated(spec.query, page = spec.pageIndex, limit = 30)
+                    val raw = pageRes.items.ifEmpty {
+                        apiClient.searchSongsPaginated(spec.query, page = 0, limit = 30).items
+                    }
+                    val ranked = AuralisRecommendationEngine.interleaveAndDedupe(
+                        tracks = raw,
+                        cooldownIds = cooldownIds,
+                        earlySkippedIds = earlySkippedIds.value,
+                        seed = seed + index * 17,
+                        maxResults = 24
+                    )
                     val updated = _discoveryCarousels.value.toMutableList()
-                    if (index in updated.indices) {
-                        updated[index] = updated[index].copy(songs = fetched, isLoading = false)
+                    if (index in updated.indices && updated[index].id == spec.id) {
+                        updated[index] = updated[index].copy(songs = ranked, isLoading = false)
                         _discoveryCarousels.value = updated
                     }
                 }
             }
-            refreshDailyMixes()
+
+            // 2. Time-of-Day Dynamic Mixes
+            launch {
+                val timeSpecs = AuralisRecommendationEngine.planTimeOfDayMixQueries(
+                    selectedLanguages = prefs.selectedLanguages,
+                    seed = seed
+                )
+                val built = coroutineScope {
+                    timeSpecs.mapIndexed { idx, (slot, query, subtitle) ->
+                        async {
+                            val raw = apiClient.searchSongsPaginated(query, page = (seed + idx) % 2, limit = 25).items
+                                .ifEmpty { apiClient.searchSongs(query, limit = 25) }
+                            val tracks = AuralisRecommendationEngine.interleaveAndDedupe(
+                                tracks = raw,
+                                cooldownIds = cooldownIds,
+                                earlySkippedIds = earlySkippedIds.value,
+                                seed = seed + 300 + idx,
+                                maxResults = 20
+                            )
+                            TimeOfDayMixData(
+                                slot = slot,
+                                isCurrentNow = idx == 0,
+                                subtitle = subtitle,
+                                tracks = tracks
+                            )
+                        }
+                    }.map { it.await() }.filter { it.tracks.isNotEmpty() }
+                }
+                if (built.isNotEmpty()) {
+                    _timeOfDayMixes.value = built
+                }
+            }
+
+            // 3. Curated Remote Playlists
+            launch {
+                val plQueries = AuralisRecommendationEngine.planCuratedPlaylistQueries(
+                    selectedLanguages = prefs.selectedLanguages,
+                    selectedMoods = prefs.selectedMoods,
+                    seed = seed
+                )
+                val lists = coroutineScope {
+                    plQueries.map { q -> async { apiClient.searchPlaylists(q, limit = 8) } }
+                        .flatMap { it.await() }
+                        .distinctBy { it.id }
+                        .take(15)
+                }
+                if (lists.isNotEmpty()) {
+                    _curatedPlaylists.value = lists
+                }
+            }
+
+            // 4. Artist Radios (with live artwork resolution)
+            launch {
+                val radioSpecs = AuralisRecommendationEngine.planArtistRadioSpecs(
+                    stats = stats,
+                    liked = liked,
+                    recent = recent,
+                    selectedLanguages = prefs.selectedLanguages,
+                    seed = seed
+                )
+                val resolvedRadios = coroutineScope {
+                    radioSpecs.map { spec ->
+                        async {
+                            val found = apiClient.searchArtists(spec.artistName, limit = 1).firstOrNull()
+                            ArtistRadioData(
+                                artistId = spec.artistId.ifBlank { found?.id.orEmpty() },
+                                artistName = found?.name?.takeIf { it.isNotBlank() } ?: spec.artistName,
+                                artworkUrl = found?.artworkUrl.orEmpty(),
+                                subtitle = spec.subtitle
+                            )
+                        }
+                    }.map { it.await() }
+                }
+                if (resolvedRadios.isNotEmpty()) {
+                    _artistRadios.value = resolvedRadios
+                }
+            }
+
+            // 5. Discover Weekly Hidden Gems (deep pages + suggestion graph excluding liked & recent)
+            launch {
+                loadDiscoverWeeklyInternal(stats, liked, recent, prefs.selectedLanguages, prefs.selectedMoods, prefs.discoveryRotationSalt, cooldownIds, seed)
+            }
+
+            // 6. Multi-Artist Blends & Daily Mixes
+            refreshDailyMixes(userInitiated = false)
         }
+    }
+
+    private suspend fun loadDiscoverWeeklyInternal(
+        stats: List<ListeningStatsEntity>,
+        liked: List<SongTrack>,
+        recent: List<SongTrack>,
+        selectedLanguages: Set<String>,
+        selectedMoods: Set<String>,
+        rotationSalt: Int,
+        cooldownIds: Set<String>,
+        seed: Int
+    ) {
+        _isLoadingDiscoverWeekly.value = true
+        val plan = AuralisRecommendationEngine.planDiscoverWeekly(
+            stats = stats,
+            liked = liked,
+            recent = recent,
+            selectedLanguages = selectedLanguages,
+            selectedMoods = selectedMoods,
+            seed = seed
+        )
+        val likedIds = liked.map { it.id }.toSet()
+        val combined = coroutineScope {
+            val deepDefs = plan.queries.map { (q, pageIdx) ->
+                async {
+                    val pageRes = apiClient.searchSongsPaginated(q, page = pageIdx, limit = 25)
+                    pageRes.items.ifEmpty { apiClient.searchSongs(q, limit = 25) }
+                }
+            }
+            val suggestionSeed = liked.firstOrNull { !it.isLocal } ?: recent.firstOrNull { !it.isLocal }
+            val sugDef = suggestionSeed?.let { async { apiClient.getSongSuggestions(it.id, it.artist) } }
+
+            val all = mutableListOf<SongTrack>()
+            deepDefs.forEach { all.addAll(it.await()) }
+            sugDef?.await()?.let { all.addAll(it) }
+            all
+        }
+
+        val freshGems = AuralisRecommendationEngine.interleaveAndDedupe(
+            tracks = combined,
+            cooldownIds = cooldownIds,
+            earlySkippedIds = earlySkippedIds.value,
+            seed = seed + 777,
+            maxResults = 25,
+            excludeIds = likedIds
+        )
+        if (freshGems.isNotEmpty()) {
+            _discoverWeekly.value = DiscoverWeeklyData(
+                title = "Discover Weekly",
+                subtitle = "${freshGems.size} deep cuts & fresh finds picked to skip your repeats",
+                seedSummary = plan.seedSummary,
+                rotationLabel = AuralisRecommendationEngine.rotationLabel(rotationSalt),
+                tracks = freshGems
+            )
+        }
+        _isLoadingDiscoverWeekly.value = false
     }
 
     fun refreshDailyMixes(userInitiated: Boolean = false) {
         viewModelScope.launch {
             _isLoadingDailyMix.value = true
+            val uid = activeUserId.value
+            val prefs = userPreferences.value
+            val nextSalt = if (userInitiated) {
+                repository.incrementDiscoveryRotationSalt(uid)
+            } else {
+                prefs.discoveryRotationSalt
+            }
             val stats = listeningStats.value
             val liked = likedSongs.value
             val recent = recentSongs.value
+            val cooldownRecent = withContext(Dispatchers.IO) { repository.getRecentCooldownSongs(uid, 60) }
+            val cooldownIds = AuralisRecommendationEngine.buildCooldownIds(cooldownRecent, earlySkippedIds.value)
+            val seed = AuralisRecommendationEngine.dailySeed(nextSalt)
 
-            val topStatArtist = stats.groupBy { it.artistName }
-                .maxByOrNull { entry -> entry.value.sumOf { it.listenedSeconds } }
-                ?.key
-                ?.split(",")?.firstOrNull()?.trim()
-
-            val topLikedArtist = liked.firstOrNull()?.artist?.split(",")?.firstOrNull()?.trim()
-            val topRecentArtist = recent.firstOrNull()?.artist?.split(",")?.firstOrNull()?.trim()
-
-            val seedSpecs = listOf(
-                Triple("MIX #1", topStatArtist ?: topLikedArtist ?: "Arijit Singh", "Your #1 personal rotation & vocals"),
-                Triple("MIX #2", topLikedArtist ?: "The Weeknd", "Synthwave, Pop & Late Night Energy"),
-                Triple("MIX #3", topRecentArtist ?: "Pritam", "Bollywood Melodies & Chart Favorites"),
-                Triple("MIX #4", "Lofi Hip Hop Beats", "Deep Focus & Chill Instrumental Vibes"),
-                Triple("MIX #5", "AR Rahman Classics", "Timeless Cinematic & Soulful Harmonies"),
-                Triple("MIX #6", "Diljit Dosanjh & Punjabi", "Upbeat Drive & High-Energy Grooves")
+            val specs = AuralisRecommendationEngine.planDailyMixSpecs(
+                stats = stats,
+                liked = liked,
+                recent = recent,
+                selectedLanguages = prefs.selectedLanguages,
+                selectedMoods = prefs.selectedMoods,
+                seed = seed
             )
 
             val mixes = coroutineScope {
-                seedSpecs.mapIndexed { idx, (badge, seed, desc) ->
+                specs.mapIndexed { idx, spec ->
                     async {
-                        val tracks = apiClient.searchSongs(seed, limit = 20)
-                        val finalTracks = if (userInitiated) tracks.shuffled() else tracks
+                        val primaryDef = async {
+                            apiClient.searchSongsPaginated(spec.primaryQuery, page = spec.pageIndex, limit = 20).items
+                                .ifEmpty { apiClient.searchSongs(spec.primaryQuery, limit = 20) }
+                        }
+                        val secondaryDef = spec.secondaryQuery?.let { sq ->
+                            async {
+                                apiClient.searchSongsPaginated(sq, page = spec.pageIndex, limit = 20).items
+                                    .ifEmpty { apiClient.searchSongs(sq, limit = 20) }
+                            }
+                        }
+                        val primaryTracks = primaryDef.await()
+                        val secondaryTracks = secondaryDef?.await().orEmpty()
+                        val merged = primaryTracks + secondaryTracks
+                        val ranked = AuralisRecommendationEngine.interleaveAndDedupe(
+                            tracks = merged,
+                            cooldownIds = cooldownIds,
+                            earlySkippedIds = earlySkippedIds.value,
+                            seed = seed + idx * 13,
+                            maxResults = 24
+                        )
+                        val secondaryArt = if (spec.isBlend) {
+                            secondaryTracks.firstOrNull { it.artworkUrl != primaryTracks.firstOrNull()?.artworkUrl }?.artworkUrl
+                                ?: ranked.getOrNull(1)?.artworkUrl.orEmpty()
+                        } else ""
+
                         DailyMixCardData(
                             index = idx + 1,
-                            badge = badge,
-                            title = "$seed Mix",
-                            subtitle = desc,
-                            seedArtist = seed,
-                            tracks = finalTracks
+                            badge = spec.badge,
+                            title = spec.title,
+                            subtitle = spec.subtitle,
+                            seedArtist = spec.seedArtist,
+                            tracks = ranked,
+                            secondaryArtworkUrl = secondaryArt,
+                            isBlend = spec.isBlend,
+                            blendArtists = spec.blendArtists
                         )
                     }
                 }.map { it.await() }.filter { it.tracks.isNotEmpty() }
@@ -594,7 +882,86 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
             }
             _isLoadingDailyMix.value = false
             if (userInitiated) {
-                showToast("Refreshed your Daily Mixes")
+                showToast("Spun fresh mixes & hidden gems")
+            }
+        }
+    }
+
+    fun spinFreshRecommendations() {
+        viewModelScope.launch {
+            repository.incrementDiscoveryRotationSalt(activeUserId.value)
+            loadInitialDiscoveryAndMixes(forceRefresh = false)
+            showToast("Rotated fresh tracks across all shelves")
+        }
+    }
+
+    fun toggleTasteLanguage(language: DiscoveryLanguage) {
+        viewModelScope.launch {
+            repository.toggleTasteLanguage(activeUserId.value, language.key)
+            loadInitialDiscoveryAndMixes(forceRefresh = false)
+        }
+    }
+
+    fun toggleTasteMood(mood: DiscoveryMood) {
+        viewModelScope.launch {
+            repository.toggleTasteMood(activeUserId.value, mood.key)
+            loadInitialDiscoveryAndMixes(forceRefresh = false)
+        }
+    }
+
+    fun applyTasteProfile(languages: Set<String>, moods: Set<String>) {
+        viewModelScope.launch {
+            repository.setTasteProfile(activeUserId.value, languages, moods)
+            _showTastePickerSheet.value = false
+            loadInitialDiscoveryAndMixes(forceRefresh = false)
+            showToast("Personalized feed updated")
+        }
+    }
+
+    fun clearTasteProfile() {
+        viewModelScope.launch {
+            repository.setTasteProfile(activeUserId.value, emptySet(), emptySet())
+            loadInitialDiscoveryAndMixes(forceRefresh = false)
+            showToast("Reset taste chips to balanced discovery")
+        }
+    }
+
+    fun setShowTastePickerSheet(show: Boolean) {
+        _showTastePickerSheet.value = show
+    }
+
+    fun playArtistRadio(radio: ArtistRadioData) {
+        viewModelScope.launch {
+            showToast("Starting ${radio.artistName} Radio…")
+            val uid = activeUserId.value
+            val prefs = userPreferences.value
+            val cooldownRecent = withContext(Dispatchers.IO) { repository.getRecentCooldownSongs(uid, 60) }
+            val cooldownIds = AuralisRecommendationEngine.buildCooldownIds(cooldownRecent, earlySkippedIds.value)
+            val seed = AuralisRecommendationEngine.dailySeed(prefs.discoveryRotationSalt)
+
+            val artistSongs = if (radio.artistId.isNotBlank()) {
+                apiClient.getArtistSongsPaginated(radio.artistId, radio.artistName, page = 0).items
+            } else {
+                apiClient.searchSongs(radio.artistName, limit = 25)
+            }
+            val leadSong = artistSongs.firstOrNull()
+            val similarSongs = if (leadSong != null) {
+                apiClient.getSongSuggestions(leadSong.id, radio.artistName)
+            } else {
+                emptyList()
+            }
+            val radioQueue = AuralisRecommendationEngine.interleaveAndDedupe(
+                tracks = artistSongs + similarSongs,
+                cooldownIds = cooldownIds,
+                earlySkippedIds = earlySkippedIds.value,
+                seed = seed + radio.artistName.hashCode(),
+                maxResults = 30
+            )
+            if (radioQueue.isNotEmpty()) {
+                playTrack(radioQueue.first(), radioQueue)
+                showToast("Playing ${radio.artistName} Radio (${radioQueue.size} tracks)")
+            } else {
+                showToast("Could not load ${radio.artistName} Radio right now")
             }
         }
     }
@@ -1161,6 +1528,67 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setShowFeedbackDialog(show: Boolean) {
         _showFeedbackDialog.value = show
+    }
+
+    fun setShowMasterAdminConsole(show: Boolean) {
+        if (show) refreshCacheSize()
+        _showMasterAdminConsole.value = show
+    }
+
+    fun submitFeedbackReport(category: String, message: String) {
+        viewModelScope.launch {
+            val uid = activeUserId.value
+            val uname = accounts.value.firstOrNull { it.userId.equals(uid, ignoreCase = true) }?.displayName ?: uid
+            repository.submitFeedbackReport(
+                userId = uid,
+                userName = uname,
+                category = category,
+                message = message
+            )
+        }
+    }
+
+    fun updateFeedbackReportStatus(reportId: Long, newStatus: String) {
+        viewModelScope.launch {
+            repository.updateFeedbackReportStatus(reportId, newStatus)
+        }
+    }
+
+    fun deleteFeedbackReport(reportId: Long) {
+        viewModelScope.launch {
+            repository.deleteFeedbackReport(reportId)
+        }
+    }
+
+    fun signOutMasterAdmin() {
+        viewModelScope.launch {
+            _showMasterAdminConsole.value = false
+            repository.setActiveUser("GUEST")
+            showToast("Exited Admin Mode · Switched to Guest Listener")
+        }
+    }
+
+    fun resetAllAppDataToFresh() {
+        viewModelScope.launch {
+            _showMasterAdminConsole.value = false
+            _detailStack.value = emptyList()
+            _searchQuery.value = ""
+            _searchResults.value = SearchAllResults()
+            earlySkippedIds.value = emptySet()
+            _timeOfDayMixes.value = emptyList()
+            _discoverWeekly.value = null
+            _curatedPlaylists.value = emptyList()
+            _artistRadios.value = emptyList()
+            _dailyMixes.value = emptyList()
+            repository.resetAllAppDataToFresh()
+            withContext(Dispatchers.IO) {
+                AudioCacheSingleton.clearStreamingCache(appContext)
+                apiClient.clearMemoryAndHttpCache()
+                _cacheSizeBytes.value = AudioCacheSingleton.getCacheSizeBytes(appContext)
+            }
+            loadInitialDiscoveryAndMixes(forceRefresh = true)
+            showToast("All app data, analytics & profiles reset to fresh state")
+        }
     }
 
     fun openShareCardSheet(track: SongTrack) {

@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessTime
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AutoGraph
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayArrow
@@ -57,6 +58,7 @@ import androidx.core.content.ContextCompat
 import com.example.data.ListeningStatsEntity
 import com.example.model.SongTrack
 import com.example.ui.components.ArtworkWithFallback
+import com.example.ui.components.DivyanshverseMinimalBadge
 import com.example.ui.components.FallbackIconType
 import com.example.ui.components.SongRowItem
 import com.example.ui.components.springPressClickable
@@ -77,6 +79,8 @@ fun WrappedScreen(
     activeUserCode: String,
     activeUserName: String,
     stats: List<ListeningStatsEntity>,
+    isMasterAdmin: Boolean = false,
+    onOpenMasterAdminConsole: () -> Unit = {},
     onPlayStatSong: (ListeningStatsEntity) -> Unit
 ) {
     val totalSeconds = remember(stats) { stats.sumOf { it.listenedSeconds } }
@@ -134,6 +138,52 @@ fun WrappedScreen(
         contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 150.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (isMasterAdmin) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(PbEmerald)
+                        .springPressClickable { onOpenMasterAdminConsole() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .testTag("wrapped_open_master_admin_banner"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            imageVector = Icons.Default.AdminPanelSettings,
+                            contentDescription = "Master Admin Console",
+                            tint = PbTextOnEmerald,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Open Master Admin Console",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = PbTextOnEmerald,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "View all users' playlists, global analytics & feedback inbox",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PbTextOnEmerald.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "OPEN",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = PbTextOnEmerald
+                    )
+                }
+            }
+        }
+
         // Header Banner
         item {
             Box(
@@ -434,6 +484,10 @@ fun WrappedScreen(
                     }
                 }
             }
+        }
+
+        item {
+            DivyanshverseMinimalBadge()
         }
     }
 }
