@@ -4,12 +4,20 @@ import android.content.Context
 import android.net.Uri
 import com.example.model.AlbumSummary
 import com.example.model.ArtistSummary
+import com.example.model.BrowseVibeSpec
 import com.example.model.DownloadLink
 import com.example.model.LyricLine
 import com.example.model.LyricsResult
 import com.example.model.PlaylistSummary
 import com.example.model.SongTrack
+import com.example.model.VibeSourceType
+import com.example.network.adapters.AudiusMapper
+import com.example.network.adapters.JioSaavnMapper
+import com.example.network.adapters.Track
+import com.example.network.adapters.TrackSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -22,12 +30,16 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import okhttp3.Cache
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 data class PaginatedResult<T>(
@@ -56,6 +68,25 @@ data class SearchAllResults(
     val playlistsHasMore: Boolean = false
 )
 
+data class MirrorHealthStatus(
+    val name: String,
+    val baseUrl: String,
+    val isHealthy: Boolean,
+    val inCooldown: Boolean,
+    val successCount: Int,
+    val failureCount: Int,
+    val lastLatencyMs: Long
+)
+
+data class HomeEditorialPayload(
+    val trendingSongs: List<SongTrack> = emptyList(),
+    val trendingPlaylists: List<PlaylistSummary> = emptyList(),
+    val chartPlaylists: List<PlaylistSummary> = emptyList(),
+    val moodTags: List<String> = emptyList(),
+    val genreTags: List<String> = emptyList(),
+    val sourceMirror: String = ""
+)
+
 class MusicApiClient(context: Context) {
 
     private val json = Json {
@@ -73,45 +104,89 @@ class MusicApiClient(context: Context) {
             }
         )
         .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
-        .connectTimeout(5000, TimeUnit.MILLISECONDS)
-        .readTimeout(6000, TimeUnit.MILLISECONDS)
-        .writeTimeout(5000, TimeUnit.MILLISECONDS)
+        .connectTimeout(4500, TimeUnit.MILLISECONDS)
+        .readTimeout(5500, TimeUnit.MILLISECONDS)
+        .writeTimeout(4500, TimeUnit.MILLISECONDS)
         .cache(Cache(httpCacheDir, 15L * 1024L * 1024L)) // 15MB HTTP disk cache
         .retryOnConnectionFailure(true)
         .build()
 
-    // 10 min TTL in-memory cache
-    private data class CacheEntry<T>(val data: T, val expiresAt: Long)
-    private val memoryCache = ConcurrentHashMap<String, CacheEntry<Any>>()
-    private val ttlMs = 10L * 60L * 1000L
+    // Tight-timeout client sharing the same pool/cache for instant Home cold launch
+    private val fastLaunchClient: OkHttpClient = okHttpClient.newBuilder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(3500, TimeUnit.MILLISECONDS)
+        .writeTimeout(2500, TimeUnit.MILLISECONDS)
+        .callTimeout(6000, TimeUnit.MILLISECONDS)
+        .build()
+
+    // Bounded LRU cache with endpoint-specific SWR TTLs (never caches empty results)
+    private val memoryCache = SwrLruCache<String, Any>(maxEntries = 320)
+    private val resolvedUrlCache = SwrLruCache<String, SongTrack>(maxEntries = 200)
 
     @Suppress("UNCHECKED_CAST")
     private fun <T : Any> getCached(key: String): T? {
-        val entry = memoryCache[key] ?: return null
-        if (System.currentTimeMillis() > entry.expiresAt) {
-            memoryCache.remove(key)
-            return null
-        }
-        return entry.data as? T
+        return memoryCache.get(key)?.value as? T
     }
 
-    private fun <T : Any> putCache(key: String, value: T) {
-        memoryCache[key] = CacheEntry(value, System.currentTimeMillis() + ttlMs)
+    @Suppress("UNCHECKED_CAST")
+    private fun <T : Any> getFreshCached(key: String): T? {
+        return memoryCache.getFresh(key) as? T
+    }
+
+    private fun <T : Any> putCache(key: String, value: T, ttlMs: Long = CacheTtl.SEARCH_MS) {
+        memoryCache.put(key, value, ttlMs)
+    }
+
+    fun getCachedResolvedTrack(trackId: String): SongTrack? {
+        return resolvedUrlCache.get(trackId)?.value?.takeIf { !it.isPreviewClip() && it.streamUrl.isNotBlank() }
+    }
+
+    fun cacheResolvedTrack(trackId: String, resolved: SongTrack) {
+        if (!resolved.isPreviewClip() && resolved.streamUrl.isNotBlank()) {
+            resolvedUrlCache.put(trackId, resolved, CacheTtl.RESOLVED_URL_MS)
+        }
     }
 
     fun clearMemoryAndHttpCache() {
         memoryCache.clear()
+        resolvedUrlCache.clear()
         try {
             okHttpClient.cache?.evictAll()
         } catch (_: Exception) {
         }
     }
 
-    // Mirrors in strict priority order
-    private val saavnMirrors = listOf(
-        "https://saavnx.vercel.app/api",
-        "https://saavn.sumit.co/api"
+    // Staggered multi-API router: optional custom instance -> saavnx.vercel.app -> saavn.sumit.co
+    // with 450ms hedge delay, exponential 429 cooldowns (30s -> 2m -> 5m + Retry-After), and request coalescing.
+    private val saavnxPrimaryBase = "https://saavnx.vercel.app/api"
+    private val saavnSumitBase = "https://saavn.sumit.co/api"
+    private val audiusBaseUrl = "https://api.audius.co/v1"
+
+    val mirrorRouter = MirrorRouter(
+        defaultClient = okHttpClient,
+        fastClient = fastLaunchClient,
+        json = json,
+        primarySaavnBase = saavnxPrimaryBase,
+        fallbackSaavnBase = saavnSumitBase
     )
+
+    private val unifiedSearchRepository = UnifiedSearchRepository(
+        mirrorRouter = mirrorRouter,
+        audiusSearcher = { q, lim -> searchAudiusUnifiedTracks(q, lim) }
+    )
+
+    val activeMirror: String
+        get() = mirrorRouter.activeMirror
+
+    fun setCustomSaavnMirror(baseUrl: String?) {
+        mirrorRouter.setCustomPrimaryHost(baseUrl)
+    }
+
+    fun getMirrorHealthStatuses(): List<MirrorHealthStatus> {
+        return mirrorRouter.getHealthStatuses(
+            extraHosts = listOf("Audius Full-Track (Backup)" to audiusBaseUrl)
+        )
+    }
 
     // Double-pass HTML entity decoder
     fun decodeHtmlEntities(input: String?): String {
@@ -158,115 +233,341 @@ class MusicApiClient(context: Context) {
         }
     }
 
-    private fun fetchFromMirrors(pathAndQuery: String): JsonObject? {
-        for (base in saavnMirrors) {
-            val raw = executeGet("$base$pathAndQuery") ?: continue
-            try {
-                val root = json.parseToJsonElement(raw).jsonObject
-                val success = root["success"]?.jsonPrimitive?.contentOrNull
-                if (success == "true" || root.containsKey("data")) {
-                    return root
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return null
+    /**
+     * Delegates to [MirrorRouter.fetchStaggeredJson]:
+     * - Highest-ranked healthy host first; hedges to backup only if first fails or exceeds 450ms.
+     * - Coalesces identical in-flight requests so parallel Home shelves never hammer the same endpoint twice.
+     */
+    private suspend fun fetchFromMirrors(
+        pathAndQuery: String,
+        bypassCacheUrl: Boolean = false,
+        preferEditorial: Boolean = false,
+        useFastClient: Boolean = false
+    ): JsonObject? {
+        return mirrorRouter.fetchStaggeredJson(
+            pathAndQuery = pathAndQuery,
+            bypassCacheUrl = bypassCacheUrl,
+            useFastClient = useFastClient
+        )?.root
     }
 
     /**
-     * Paginated song search (`page` is 0-based in our ViewModel; Saavn mirrors accept `page=0` or `page=1+`).
-     * Note: On `saavn.sumit.co` / `saavnx.vercel.app`, `page=0` and `page=1` can sometimes return the first slice,
-     * so we map logical page 0 -> API page 1, logical page 1 -> API page 2, etc., while also passing `page` cleanly
-     * and deduplicating by ID in the ViewModel.
+     * Compact instant-launch songs fetcher: races `saavnx.vercel.app` and `saavn.sumit.co`
+     * concurrently with tight timeouts, falling back to Audius full-track API if both fail.
+     */
+    suspend fun fetchFastLaunchSongs(
+        query: String = "trending hindi punjabi songs",
+        limit: Int = 24,
+        forceRefresh: Boolean = false
+    ): List<SongTrack> = withContext(Dispatchers.IO) {
+        val cleaned = query.trim().ifBlank { "trending hindi punjabi songs" }
+        val cacheKey = "fast_launch_songs_${cleaned.lowercase()}_$limit"
+        if (!forceRefresh) getCached<List<SongTrack>>(cacheKey)?.let { return@withContext it }
+
+        val encoded = Uri.encode(cleaned)
+        val root = fetchFromMirrors(
+            pathAndQuery = "/search/songs?query=$encoded&page=1&limit=$limit",
+            bypassCacheUrl = forceRefresh,
+            useFastClient = true
+        )
+        val raw = root?.get("data")?.jsonObject?.get("results")?.jsonArray
+            ?.mapNotNull { parseSaavnSong(it.jsonObject) }
+            ?.filter { (it.streamUrl.isNotBlank() || it.downloadLinks.isNotEmpty()) && !it.isPreviewClip() }
+            ?.distinctBy { it.id }
+            .orEmpty()
+        if (raw.isNotEmpty()) {
+            val ranked = SearchRanker.rankSongs(cleaned, raw)
+            putCache(cacheKey, ranked, CacheTtl.CHARTS_TRENDING_MS)
+            return@withContext ranked
+        }
+
+        // Backup: Audius full-track API
+        val audius = searchAudiusFullTracks(cleaned, limit)
+            .filter { !it.isPreviewClip() }
+            .distinctBy { it.id }
+        if (audius.isNotEmpty()) {
+            putCache(cacheKey, audius, CacheTtl.CHARTS_TRENDING_MS)
+        }
+        audius
+    }
+
+    /**
+     * Compact instant-launch playlists fetcher: races `saavnx.vercel.app` and `saavn.sumit.co`
+     * concurrently with tight timeouts.
+     */
+    suspend fun fetchFastLaunchPlaylists(
+        query: String = "trending hits",
+        limit: Int = 10,
+        forceRefresh: Boolean = false
+    ): List<PlaylistSummary> = withContext(Dispatchers.IO) {
+        val cleaned = query.trim().ifBlank { "trending hits" }
+        val cacheKey = "fast_launch_playlists_${cleaned.lowercase()}_$limit"
+        if (!forceRefresh) getCached<List<PlaylistSummary>>(cacheKey)?.let { return@withContext it }
+
+        val encoded = Uri.encode(cleaned)
+        val root = fetchFromMirrors(
+            pathAndQuery = "/search/playlists?query=$encoded&page=1&limit=$limit",
+            bypassCacheUrl = forceRefresh,
+            useFastClient = true
+        )
+        val list = root?.get("data")?.jsonObject?.get("results")?.jsonArray
+            ?.mapNotNull { parseSaavnPlaylistSummary(it.jsonObject) }
+            ?.distinctBy { it.id }
+            .orEmpty()
+        if (list.isNotEmpty()) {
+            putCache(cacheKey, list, CacheTtl.CHARTS_TRENDING_MS)
+        }
+        list
+    }
+
+    /**
+     * Fetches the editorial payload with parallelized calls via the healthy mirror racer.
+     */
+    suspend fun fetchHomeEditorial(forceRefresh: Boolean = false): HomeEditorialPayload = withContext(Dispatchers.IO) {
+        val cacheKey = "home_editorial_payload"
+        if (!forceRefresh) {
+            getCached<HomeEditorialPayload>(cacheKey)?.let { return@withContext it }
+        }
+
+        val (songsRes, playlistsRes, chartsRes) = coroutineScope {
+            val sDef = async { fetchFastLaunchSongs(forceRefresh = forceRefresh) }
+            val pDef = async { fetchFastLaunchPlaylists(forceRefresh = forceRefresh) }
+            val cDef = async { fetchCharts(forceRefresh = forceRefresh) }
+            Triple(sDef.await(), pDef.await(), cDef.await())
+        }
+
+        val payload = HomeEditorialPayload(
+            trendingSongs = songsRes.distinctBy { it.id }.take(30),
+            trendingPlaylists = playlistsRes.distinctBy { it.id }.take(16),
+            chartPlaylists = chartsRes.distinctBy { it.id }.take(16),
+            sourceMirror = activeMirror
+        )
+        if (payload.trendingSongs.isNotEmpty() || payload.trendingPlaylists.isNotEmpty() || payload.chartPlaylists.isNotEmpty()) {
+            putCache(cacheKey, payload, CacheTtl.HOME_EDITORIAL_MS)
+        }
+        payload
+    }
+
+    suspend fun fetchTrendingSongs(forceRefresh: Boolean = false): List<SongTrack> = withContext(Dispatchers.IO) {
+        val cacheKey = "editorial_trending_songs"
+        if (!forceRefresh) getCached<List<SongTrack>>(cacheKey)?.let { return@withContext it }
+
+        val tracks = fetchFastLaunchSongs(query = "trending hindi punjabi songs", limit = 30, forceRefresh = forceRefresh)
+        if (tracks.isNotEmpty()) putCache(cacheKey, tracks, CacheTtl.CHARTS_TRENDING_MS)
+        tracks
+    }
+
+    suspend fun fetchTrendingPlaylists(forceRefresh: Boolean = false): List<PlaylistSummary> = withContext(Dispatchers.IO) {
+        val cacheKey = "editorial_trending_playlists"
+        if (!forceRefresh) getCached<List<PlaylistSummary>>(cacheKey)?.let { return@withContext it }
+
+        val playlists = fetchFastLaunchPlaylists(query = "trending hits", limit = 15, forceRefresh = forceRefresh)
+        if (playlists.isNotEmpty()) putCache(cacheKey, playlists, CacheTtl.CHARTS_TRENDING_MS)
+        playlists
+    }
+
+    suspend fun fetchCharts(forceRefresh: Boolean = false): List<PlaylistSummary> = withContext(Dispatchers.IO) {
+        val cacheKey = "editorial_charts"
+        if (!forceRefresh) getCached<List<PlaylistSummary>>(cacheKey)?.let { return@withContext it }
+
+        val charts = fetchFastLaunchPlaylists(query = "top charts india", limit = 12, forceRefresh = forceRefresh)
+        if (charts.isNotEmpty()) putCache(cacheKey, charts, CacheTtl.CHARTS_TRENDING_MS)
+        charts
+    }
+
+    suspend fun fetchMoods(): List<String> = emptyList()
+
+    suspend fun fetchGenres(): List<String> = emptyList()
+
+    suspend fun getRelatedArtists(artistId: String): List<ArtistSummary> = withContext(Dispatchers.IO) {
+        if (artistId.isBlank()) return@withContext emptyList()
+        val cacheKey = "artist_related_$artistId"
+        getCached<List<ArtistSummary>>(cacheKey)?.let { return@withContext it }
+        val root = fetchFromMirrors("/artists/${Uri.encode(artistId)}/related")
+        val arr = when (val data = root?.get("data")) {
+            is JsonArray -> data
+            is JsonObject -> (data["results"] as? JsonArray) ?: (data["artists"] as? JsonArray)
+            else -> null
+        }
+        val list = arr?.mapNotNull { el -> (el as? JsonObject)?.let { parseSaavnArtistSummary(it) } }
+            ?.distinctBy { it.id }
+            .orEmpty()
+        if (list.isNotEmpty()) putCache(cacheKey, list, CacheTtl.ARTIST_ALBUM_MS)
+        list
+    }
+
+    private fun resolveEditorialPlaylistQuery(vibe: BrowseVibeSpec): String {
+        return when (vibe.id) {
+            "vibe_trending" -> "Trending Today"
+            "vibe_charts" -> "Top 50 India"
+            "vibe_viral" -> "Viral Hits India"
+            "vibe_new" -> "New Releases Hindi"
+            "vibe_hindi" -> "Trending Hindi"
+            "vibe_punjabi" -> "Trending Punjabi"
+            "vibe_english" -> "Top 50 Global"
+            "vibe_gym" -> "Workout Hits"
+            "vibe_chill", "vibe_lofi" -> "Hindi Lofi"
+            "vibe_party" -> "Bollywood Party Hits"
+            "vibe_sad" -> "Best Of Sad Songs Hindi"
+            "vibe_2000s", "vibe_90s" -> "2000s Bollywood Hits"
+            else -> vibe.query.trim().ifBlank { vibe.title }
+        }
+    }
+
+    private fun isExcludedCategoryPlaylistTitle(title: String): Boolean {
+        val lower = title.lowercase()
+        return lower.contains("jukebox") ||
+            lower.contains("non stop") ||
+            lower.contains("non-stop") ||
+            lower.contains("ringtone")
+    }
+
+    /**
+     * 2-Step Editorial Playlist Hydration for Browse & Vibes category buttons:
+     * NEVER calls `/api/search/songs`.
+     * - Step A: `GET /api/search/playlists?query={mappedQuery}&limit=5`
+     * - Step B: Pick the top 1–2 playlists from `data.results` (skip "Jukebox", "Non Stop", "Ringtone")
+     * - Step C: `GET /api/playlists?id={playlistId}&limit=40`
+     * - Step D: Merge songs, deduplicate by song ID, and cache in memory for 30 minutes.
+     */
+    suspend fun fetchVibeTracks(vibe: BrowseVibeSpec): List<SongTrack> = withContext(Dispatchers.IO) {
+        val cacheKey = "vibe_tracks_${vibe.id}"
+        getFreshCached<List<SongTrack>>(cacheKey)?.let { return@withContext it }
+
+        val mappedQuery = resolveEditorialPlaylistQuery(vibe)
+        val encodedQuery = Uri.encode(mappedQuery)
+
+        // Step A: Search editorial playlists for the mapped query
+        val searchRoot = fetchFromMirrors("/search/playlists?query=$encodedQuery&limit=5")
+        val resultsArr = (searchRoot?.get("data") as? JsonObject)?.get("results") as? JsonArray
+        val candidatePlaylists = resultsArr
+            ?.mapNotNull { el -> (el as? JsonObject)?.let { parseSaavnPlaylistSummary(it) } }
+            ?.distinctBy { it.id }
+            .orEmpty()
+
+        // Step B: Pick top 1 or 2 playlists, skipping Jukebox / Non Stop / Ringtone
+        val selectedPlaylists = candidatePlaylists
+            .filter { it.id.isNotBlank() && !isExcludedCategoryPlaylistTitle(it.title) }
+            .take(2)
+
+        if (selectedPlaylists.isEmpty()) {
+            return@withContext emptyList()
+        }
+
+        // Step C: Hydrate actual songs inside the selected playlists
+        val mergedSongs = coroutineScope {
+            selectedPlaylists.map { playlist ->
+                async {
+                    val playlistRoot = fetchFromMirrors("/playlists?id=${Uri.encode(playlist.id)}&limit=40")
+                    val dataObj = playlistRoot?.get("data") as? JsonObject
+                    val songsArr = dataObj?.get("songs") as? JsonArray
+                    songsArr
+                        ?.mapNotNull { el -> (el as? JsonObject)?.let { parseSaavnSong(it) } }
+                        .orEmpty()
+                }
+            }.flatMap { it.await() }
+        }
+
+        // Step D: Merge, filter playable full tracks, and deduplicate by song ID
+        val tracks = mergedSongs
+            .filter { !it.isPreviewClip() && it.streamUrl.isNotBlank() }
+            .distinctBy { it.id }
+
+        if (tracks.isNotEmpty()) {
+            putCache(cacheKey, tracks, CacheTtl.CHARTS_TRENDING_MS) // 30 minutes
+        }
+        tracks
+    }
+
+    /**
+     * Paginated song search routed through [UnifiedSearchRepository]:
+     * - Sends the user's exact, unmodified query.
+     * - Queries Tier 1 (JioSaavn via staggered MirrorRouter) first.
+     * - Automatically gap-fills with Tier 2 (Audius) if Tier 1 returns `< 5` songs OR top-3 title
+     *   similarity is `< 0.75`, then deduplicates cross-API tracks and re-ranks locally.
      */
     suspend fun searchSongsPaginated(
         query: String,
         page: Int = 0,
-        limit: Int = 40
+        limit: Int = 40,
+        allowAudiusGapFill: Boolean = true
     ): PaginatedResult<SongTrack> = withContext(Dispatchers.IO) {
         val cleaned = query.trim()
         if (cleaned.isEmpty()) return@withContext PaginatedResult()
         val apiPage = page + 1
-        val cacheKey = "search_songs_p_${cleaned.lowercase()}_${apiPage}_$limit"
+        val cacheKey = "search_songs_p_${cleaned.lowercase()}_${apiPage}_${limit}_$allowAudiusGapFill"
         getCached<PaginatedResult<SongTrack>>(cacheKey)?.let { return@withContext it }
 
-        val encoded = Uri.encode(cleaned)
-        val root = fetchFromMirrors("/search/songs?query=$encoded&page=$apiPage&limit=$limit")
-        val dataObj = root?.get("data")?.jsonObject
-        val total = dataObj?.get("total")?.jsonPrimitive?.intOrNull ?: 0
-        val results = dataObj?.get("results")?.jsonArray
-            ?.mapNotNull { parseSaavnSong(it.jsonObject) }
-            ?.filter { it.streamUrl.isNotBlank() || it.downloadLinks.isNotEmpty() }
-            ?.distinctBy { it.id }
-            .orEmpty()
-
-        if (results.isNotEmpty()) {
-            val loadedSoFarEstimate = (page + 1) * results.size
-            val hasMore = results.size >= 8 && (total == 0 || loadedSoFarEstimate < total)
-            val res = PaginatedResult(
-                items = results,
-                total = if (total > 0) maxOf(total, results.size) else results.size,
-                page = page,
-                hasMore = hasMore
-            )
-            putCache(cacheKey, res)
-            return@withContext res
+        val res = unifiedSearchRepository.searchSongsPaginated(
+            exactQuery = cleaned,
+            page = page,
+            limit = limit,
+            allowAudiusGapFill = allowAudiusGapFill
+        )
+        if (res.items.isNotEmpty()) {
+            putCache(cacheKey, res, CacheTtl.SEARCH_MS)
         }
-
-        // Fallback 3: iTunes Search API (only on first page if Saavn mirrors fail)
-        if (page == 0) {
-            val itunesTracks = searchItunesFallback(cleaned, limit).distinctBy { it.id }
-            val res = PaginatedResult(
-                items = itunesTracks,
-                total = itunesTracks.size,
-                page = 0,
-                hasMore = false
-            )
-            if (itunesTracks.isNotEmpty()) putCache(cacheKey, res)
-            return@withContext res
-        }
-
-        PaginatedResult(page = page, hasMore = false)
+        res
     }
 
     suspend fun searchSongs(query: String, limit: Int = 40): List<SongTrack> {
         return searchSongsPaginated(query, page = 0, limit = limit).items
     }
 
-    private fun searchItunesFallback(query: String, limit: Int): List<SongTrack> {
+    /**
+     * Full-length, key-free Audius fallback API (`https://api.audius.co/v1`) mapped strictly
+     * via [AudiusMapper] (never passed into JioSaavn parsers).
+     */
+    private fun searchAudiusUnifiedTracks(query: String, limit: Int): List<Track> {
+        if (mirrorRouter.isInCooldown(audiusBaseUrl)) return emptyList()
+        val start = System.currentTimeMillis()
         return try {
             val encoded = Uri.encode(query)
-            val raw = executeGet("https://itunes.apple.com/search?term=$encoded&entity=song&limit=$limit")
-                ?: return emptyList()
-            val root = json.parseToJsonElement(raw).jsonObject
-            val arr = root["results"]?.jsonArray ?: return emptyList()
-            arr.mapNotNull { el ->
-                val obj = el.jsonObject
-                val trackId = obj["trackId"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
-                val previewUrl = forceHttps(obj["previewUrl"]?.jsonPrimitive?.contentOrNull)
-                if (previewUrl.isBlank()) return@mapNotNull null
-                val title = decodeHtmlEntities(obj["trackName"]?.jsonPrimitive?.contentOrNull)
-                val artist = decodeHtmlEntities(obj["artistName"]?.jsonPrimitive?.contentOrNull)
-                val album = decodeHtmlEntities(obj["collectionName"]?.jsonPrimitive?.contentOrNull)
-                val rawArt = forceHttps(obj["artworkUrl100"]?.jsonPrimitive?.contentOrNull)
-                val hiResArt = rawArt.replace("100x100bb", "500x500bb")
-                val timeMs = obj["trackTimeMillis"]?.jsonPrimitive?.longOrNull ?: 30_000L
-                val year = obj["releaseDate"]?.jsonPrimitive?.contentOrNull?.take(4).orEmpty()
-                SongTrack(
-                    id = "itunes-$trackId",
-                    title = title.ifBlank { "Unknown Track" },
-                    artist = artist.ifBlank { "Unknown Artist" },
-                    album = album,
-                    artworkUrl = hiResArt,
-                    durationSec = (timeMs / 1000L).toInt().coerceAtLeast(15),
-                    streamUrl = previewUrl,
-                    downloadLinks = listOf(DownloadLink("320kbps", previewUrl)),
-                    year = year
-                )
+            val url = "$audiusBaseUrl/tracks/search?query=$encoded&app_name=Auralis"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Auralis/1.0 (Android)")
+                .build()
+            var isRateLimited = false
+            var retryAfter: String? = null
+            var isServerError = false
+            val raw = fastLaunchClient.newCall(req).execute().use { resp ->
+                when {
+                    resp.code == 429 -> {
+                        isRateLimited = true
+                        retryAfter = resp.header("Retry-After")
+                        null
+                    }
+                    resp.code in 500..599 -> {
+                        isServerError = true
+                        null
+                    }
+                    !resp.isSuccessful -> null
+                    else -> resp.body?.string()
+                }
             }
-        } catch (_: Exception) {
+            val elapsed = System.currentTimeMillis() - start
+            if (isRateLimited) {
+                mirrorRouter.recordRateLimit429(audiusBaseUrl, retryAfter, elapsed)
+                return emptyList()
+            }
+            if (isServerError || raw.isNullOrBlank()) {
+                mirrorRouter.recordFailure(audiusBaseUrl, elapsed, applyCooldown = isServerError)
+                return emptyList()
+            }
+            val root = json.parseToJsonElement(raw).jsonObject
+            val tracks = AudiusMapper.mapTrackSearchResponse(root, audiusBaseUrl, limit)
+            mirrorRouter.recordSuccess(audiusBaseUrl, elapsed)
+            tracks
+        } catch (e: Exception) {
+            val hard = e is UnknownHostException || e is SocketTimeoutException
+            mirrorRouter.recordFailure(audiusBaseUrl, System.currentTimeMillis() - start, applyCooldown = hard)
             emptyList()
         }
+    }
+
+    private fun searchAudiusFullTracks(query: String, limit: Int): List<SongTrack> {
+        return searchAudiusUnifiedTracks(query, limit).map { it.toSongTrack() }
     }
 
     suspend fun searchAlbumsPaginated(
@@ -374,38 +675,147 @@ class MusicApiClient(context: Context) {
         return searchPlaylistsPaginated(query, page = 0, limit = limit).items
     }
 
-    suspend fun getSongById(songId: String): SongTrack? = withContext(Dispatchers.IO) {
-        if (songId.startsWith("itunes-") || songId.startsWith("local-")) return@withContext null
+    suspend fun getSongById(songId: String, bypassCache: Boolean = false): SongTrack? = withContext(Dispatchers.IO) {
+        if (songId.startsWith("itunes-") || songId.startsWith("local-") || songId.startsWith("audius-")) {
+            return@withContext null
+        }
         val cacheKey = "song_$songId"
-        getCached<SongTrack>(cacheKey)?.let { return@withContext it }
+        if (!bypassCache) {
+            getCached<SongTrack>(cacheKey)?.let { return@withContext it }
+        }
 
-        val root = fetchFromMirrors("/songs/$songId")
+        val root = fetchFromMirrors("/songs/$songId", bypassCacheUrl = bypassCache)
+            ?: fetchFromMirrors("/songs?id=${Uri.encode(songId)}", bypassCacheUrl = bypassCache)
         val dataEl = root?.get("data")
         val firstObj = when (dataEl) {
             is JsonArray -> dataEl.firstOrNull()?.jsonObject
             is JsonObject -> dataEl
             else -> null
         }
-        val track = firstObj?.let { parseSaavnSong(it) }
-        if (track != null) putCache(cacheKey, track)
+        val track = firstObj?.let { parseSaavnSong(it) }?.takeIf { !it.isPreviewClip() }
+        if (track != null) {
+            putCache(cacheKey, track, CacheTtl.RESOLVED_URL_MS)
+            cacheResolvedTrack(songId, track)
+        }
         track
+    }
+
+    /**
+     * Resolves a verified full-length replacement for any 30-second preview clip or truncated
+     * runtime stream using cleaned `"$title $primaryArtist"` search, preferring `aac.saavncdn.com`
+     * full-length tracks and caching the resolved URL by original track ID for 30 minutes.
+     */
+    suspend fun resolveFullLengthReplacement(track: SongTrack): SongTrack? = withContext(Dispatchers.IO) {
+        if (track.isLocal) return@withContext null
+        getCachedResolvedTrack(track.id)?.let { return@withContext it }
+
+        val cleanTitle = cleanSongTitleForLyrics(track.title)
+        val primaryArtist = track.artist.split(",", "&", "feat.", "ft.", ignoreCase = true)
+            .firstOrNull()?.trim().orEmpty()
+        val query = listOf(cleanTitle, primaryArtist).filter { it.isNotBlank() }.joinToString(" ").trim()
+        if (query.isBlank()) return@withContext null
+
+        val saavnCandidates = fetchFromMirrors("/search/songs?query=${Uri.encode(query)}&page=1&limit=15")
+            ?.get("data")?.jsonObject?.get("results")?.jsonArray
+            ?.mapNotNull { parseSaavnSong(it.jsonObject) }
+            ?.filter { !it.isPreviewClip() && it.durationSec >= 45 && it.streamUrl.isNotBlank() && !SongTrack.isPreviewOnlyUrl(it.streamUrl) }
+            .orEmpty()
+
+        pickBestFullMatch(cleanTitle, primaryArtist, saavnCandidates)?.let {
+            cacheResolvedTrack(track.id, it)
+            return@withContext it
+        }
+
+        // Also try title-only query if artist formatting caused a miss
+        if (cleanTitle.length >= 3 && cleanTitle != query) {
+            val titleOnlyCandidates = fetchFromMirrors("/search/songs?query=${Uri.encode(cleanTitle)}&page=1&limit=15")
+                ?.get("data")?.jsonObject?.get("results")?.jsonArray
+                ?.mapNotNull { parseSaavnSong(it.jsonObject) }
+                ?.filter { !it.isPreviewClip() && it.durationSec >= 45 && it.streamUrl.isNotBlank() && !SongTrack.isPreviewOnlyUrl(it.streamUrl) }
+                .orEmpty()
+            pickBestFullMatch(cleanTitle, primaryArtist, titleOnlyCandidates)?.let {
+                cacheResolvedTrack(track.id, it)
+                return@withContext it
+            }
+        }
+
+        // 3rd backup: Audius full-length catalog
+        val audiusCandidates = searchAudiusFullTracks(query, limit = 10)
+            .filter { !it.isPreviewClip() && it.durationSec >= 45 }
+        pickBestFullMatch(cleanTitle, primaryArtist, audiusCandidates)?.also {
+            cacheResolvedTrack(track.id, it)
+        }
+    }
+
+    /**
+     * Refreshes a failing or truncated stream URL: checks 30m resolved cache, tries fresh
+     * `/api/songs/{id}` hydration from fastest healthy mirror, then falls back to cleaned
+     * `"$title $primaryArtist"` full-length replacement search (preferring `aac.saavncdn.com`).
+     */
+    suspend fun refreshFullStreamTrack(track: SongTrack, forceSearchReplacement: Boolean = false): SongTrack? = withContext(Dispatchers.IO) {
+        if (track.isLocal) return@withContext null
+        if (!forceSearchReplacement) {
+            getCachedResolvedTrack(track.id)?.let { return@withContext it }
+            if (!track.isPreviewClip() && !track.isAudiusTrack()) {
+                getSongById(track.id, bypassCache = true)?.let { refreshed ->
+                    if (refreshed.streamUrl.isNotBlank() && !refreshed.isPreviewClip()) {
+                        cacheResolvedTrack(track.id, refreshed)
+                        return@withContext refreshed
+                    }
+                }
+            }
+        }
+        resolveFullLengthReplacement(track)
+    }
+
+    private fun pickBestFullMatch(
+        cleanTitle: String,
+        primaryArtist: String,
+        candidates: List<SongTrack>
+    ): SongTrack? {
+        if (candidates.isEmpty()) return null
+        val targetTitle = cleanTitle.lowercase()
+        val targetArtist = primaryArtist.lowercase()
+
+        val scored = candidates.map { cand ->
+            val candTitle = cleanSongTitleForLyrics(cand.title).lowercase()
+            val candArtist = cand.artist.lowercase()
+            var score = 0
+            if (candTitle == targetTitle) score += 60
+            else if (candTitle.contains(targetTitle) || targetTitle.contains(candTitle)) score += 35
+            if (targetArtist.isNotBlank()) {
+                if (candArtist.contains(targetArtist)) score += 30
+                else if (targetArtist.split(" ").any { it.length >= 3 && candArtist.contains(it) }) score += 15
+            }
+            if (cand.durationSec >= 120) score += 18
+            else if (cand.durationSec >= 60) score += 10
+            if (cand.streamUrl.contains("aac.saavncdn.com", ignoreCase = true)) score += 20
+            if (!cand.isAudiusTrack()) score += 10 // Prefer studio Saavn master over indie cover
+            cand to score
+        }.maxByOrNull { it.second } ?: return null
+
+        return if (scored.second >= 35) scored.first else null
     }
 
     suspend fun getSongSuggestions(songId: String, fallbackArtist: String = ""): List<SongTrack> = withContext(Dispatchers.IO) {
         val cacheKey = "suggestions_$songId"
         getCached<List<SongTrack>>(cacheKey)?.let { return@withContext it }
 
-        if (!songId.startsWith("itunes-") && !songId.startsWith("local-")) {
-            val root = fetchFromMirrors("/songs/$songId/suggestions?limit=25")
+        if (!songId.startsWith("itunes-") && !songId.startsWith("local-") && !songId.startsWith("audius-")) {
+            val root = fetchFromMirrors("/songs/$songId/suggestions?limit=25", preferEditorial = true)
             val dataArr = root?.get("data") as? JsonArray
-            val list = dataArr?.mapNotNull { parseSaavnSong(it.jsonObject) }?.distinctBy { it.id }.orEmpty()
+            val list = dataArr
+                ?.mapNotNull { parseSaavnSong(it.jsonObject) }
+                ?.filter { !it.isPreviewClip() }
+                ?.distinctBy { it.id }
+                .orEmpty()
             if (list.isNotEmpty()) {
-                putCache(cacheKey, list)
+                putCache(cacheKey, list, CacheTtl.SUGGESTIONS_MS)
                 return@withContext list
             }
         }
         if (fallbackArtist.isNotBlank()) {
-            return@withContext searchSongs(fallbackArtist, limit = 25)
+            return@withContext searchSongs(fallbackArtist, limit = 25).filter { !it.isPreviewClip() }
         }
         emptyList()
     }
@@ -418,9 +828,13 @@ class MusicApiClient(context: Context) {
         val dataObj = root?.get("data") as? JsonObject ?: return@withContext null
         val summary = parseSaavnAlbumSummary(dataObj) ?: return@withContext null
         val songsArr = dataObj["songs"] as? JsonArray
-        val songs = songsArr?.mapNotNull { parseSaavnSong(it.jsonObject) }?.distinctBy { it.id }.orEmpty()
+        val songs = songsArr
+            ?.mapNotNull { parseSaavnSong(it.jsonObject) }
+            ?.filter { !it.isPreviewClip() }
+            ?.distinctBy { it.id }
+            .orEmpty()
         val result = summary.copy(songs = songs, songCount = if (songs.isNotEmpty()) songs.size else summary.songCount)
-        putCache(cacheKey, result)
+        putCache(cacheKey, result, CacheTtl.ARTIST_ALBUM_MS)
         result
     }
 
@@ -434,6 +848,7 @@ class MusicApiClient(context: Context) {
         val base = parseSaavnArtistSummary(dataObj) ?: return@withContext null
         val topSongs = (dataObj["topSongs"] as? JsonArray)
             ?.mapNotNull { parseSaavnSong(it.jsonObject) }
+            ?.filter { !it.isPreviewClip() }
             ?.distinctBy { it.id }
             .orEmpty()
         val topAlbums = (dataObj["topAlbums"] as? JsonArray)
@@ -441,7 +856,7 @@ class MusicApiClient(context: Context) {
             ?.distinctBy { it.id }
             .orEmpty()
         val full = base.copy(topSongs = topSongs, albums = topAlbums)
-        putCache(cacheKey, full)
+        putCache(cacheKey, full, CacheTtl.ARTIST_ALBUM_MS)
         full
     }
 
@@ -462,7 +877,11 @@ class MusicApiClient(context: Context) {
             val dataObj = root?.get("data") as? JsonObject
             val total = dataObj?.get("total")?.jsonPrimitive?.intOrNull ?: 0
             val songsArr = (dataObj?.get("songs") as? JsonArray) ?: (dataObj?.get("results") as? JsonArray)
-            val songs = songsArr?.mapNotNull { parseSaavnSong(it.jsonObject) }?.distinctBy { it.id }.orEmpty()
+            val songs = songsArr
+                ?.mapNotNull { parseSaavnSong(it.jsonObject) }
+                ?.filter { !it.isPreviewClip() }
+                ?.distinctBy { it.id }
+                .orEmpty()
             if (songs.isNotEmpty()) {
                 val hasMore = songs.size >= 8 && (total == 0 || (page + 1) * songs.size < total)
                 val res = PaginatedResult(
@@ -471,7 +890,7 @@ class MusicApiClient(context: Context) {
                     page = page,
                     hasMore = hasMore
                 )
-                putCache(cacheKey, res)
+                putCache(cacheKey, res, CacheTtl.ARTIST_ALBUM_MS)
                 return@withContext res
             }
         }
@@ -511,7 +930,7 @@ class MusicApiClient(context: Context) {
                     page = page,
                     hasMore = hasMore
                 )
-                putCache(cacheKey, res)
+                putCache(cacheKey, res, CacheTtl.ARTIST_ALBUM_MS)
                 return@withContext res
             }
         }
@@ -542,11 +961,12 @@ class MusicApiClient(context: Context) {
         val base = parseSaavnPlaylistSummary(dataObj) ?: return@withContext null
         val songs = (dataObj["songs"] as? JsonArray)
             ?.mapNotNull { parseSaavnSong(it.jsonObject) }
+            ?.filter { !it.isPreviewClip() }
             ?.distinctBy { it.id }
             .orEmpty()
         val totalSongCount = maxOf(base.songCount, songs.size)
         val full = base.copy(songs = songs, songCount = totalSongCount)
-        putCache(cacheKey, full)
+        putCache(cacheKey, full, CacheTtl.VIBES_PLAYLISTS_MS)
         full
     }
 
@@ -695,76 +1115,83 @@ class MusicApiClient(context: Context) {
         return result.sortedBy { it.timestampMs }
     }
 
-    // JSON Helpers for Saavn Mirrors
+    // JSON Helpers for Saavn Mirrors (delegated strictly to isolated JioSaavnMapper)
     private fun parseSaavnSong(obj: JsonObject): SongTrack? {
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
-        val title = decodeHtmlEntities(
-            obj["name"]?.jsonPrimitive?.contentOrNull
-                ?: obj["title"]?.jsonPrimitive?.contentOrNull
-        )
-        if (title.isBlank()) return null
+        return JioSaavnMapper.mapSongObject(obj, mirrorRouter.sourceForHost(activeMirror))?.toSongTrack()
+    }
 
-        var artistName = ""
-        var primaryArtistId = ""
-        val artistsObj = obj["artists"] as? JsonObject
-        val primaryArr = artistsObj?.get("primary") as? JsonArray
-        if (!primaryArr.isNullOrEmpty()) {
-            artistName = primaryArr.mapNotNull {
-                decodeHtmlEntities(it.jsonObject["name"]?.jsonPrimitive?.contentOrNull)
-            }.filter { it.isNotBlank() }.joinToString(", ")
-            primaryArtistId = primaryArr.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull.orEmpty()
+    private fun extractSongsDeep(element: JsonElement?): List<SongTrack> {
+        if (element == null) return emptyList()
+        val out = mutableListOf<SongTrack>()
+        when (element) {
+            is JsonArray -> element.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val parsed = parseSaavnSong(obj)
+                if (parsed != null) out.add(parsed)
+                else {
+                    out.addAll(extractSongsDeep(obj["songs"]))
+                    out.addAll(extractSongsDeep(obj["results"]))
+                }
+            }
+            is JsonObject -> {
+                out.addAll(extractSongsDeep(element["songs"]))
+                out.addAll(extractSongsDeep(element["results"]))
+                out.addAll(extractSongsDeep(element["tracks"]))
+                if (out.isEmpty()) parseSaavnSong(element)?.let { out.add(it) }
+            }
+            else -> {}
         }
-        if (artistName.isBlank()) {
-            artistName = decodeHtmlEntities(
-                obj["primaryArtists"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["subtitle"]?.jsonPrimitive?.contentOrNull
-                    ?: "Unknown Artist"
-            )
+        return out
+    }
+
+    private fun extractPlaylistsDeep(element: JsonElement?): List<PlaylistSummary> {
+        if (element == null) return emptyList()
+        val out = mutableListOf<PlaylistSummary>()
+        when (element) {
+            is JsonArray -> element.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty().lowercase()
+                if (type.isBlank() || type.contains("playlist") || type.contains("chart")) {
+                    parseSaavnPlaylistSummary(obj)?.let { out.add(it) }
+                }
+            }
+            is JsonObject -> {
+                out.addAll(extractPlaylistsDeep(element["playlists"]))
+                out.addAll(extractPlaylistsDeep(element["results"]))
+                out.addAll(extractPlaylistsDeep(element["charts"]))
+            }
+            else -> {}
         }
+        return out
+    }
 
-        val albumObj = obj["album"] as? JsonObject
-        val albumName = decodeHtmlEntities(albumObj?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty())
-        val albumId = albumObj?.get("id")?.jsonPrimitive?.contentOrNull.orEmpty()
-
-        val artworkUrl = extractBestImageUrl(obj["image"])
-        val durationSec = obj["duration"]?.jsonPrimitive?.intOrNull
-            ?: obj["duration"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-            ?: 0
-        val year = obj["year"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val language = obj["language"]?.jsonPrimitive?.contentOrNull.orEmpty()
-
-        val downloadLinks = extractDownloadLinks(obj["downloadUrl"])
-        val bestStreamUrl = when {
-            downloadLinks.isNotEmpty() -> {
-                val order = listOf("320kbps", "160kbps", "96kbps", "48kbps")
-                var picked = ""
-                for (q in order) {
-                    val match = downloadLinks.firstOrNull { it.quality.equals(q, ignoreCase = true) && it.url.isNotBlank() }
-                    if (match != null) {
-                        picked = match.url
-                        break
+    private fun extractTagNames(element: JsonElement?): List<String> {
+        if (element == null) return emptyList()
+        val out = mutableListOf<String>()
+        when (element) {
+            is JsonArray -> element.forEach { el ->
+                when (el) {
+                    is JsonObject -> {
+                        val name = decodeHtmlEntities(
+                            el["name"]?.jsonPrimitive?.contentOrNull
+                                ?: el["title"]?.jsonPrimitive?.contentOrNull
+                        )
+                        if (name.isNotBlank()) out.add(name)
+                    }
+                    else -> {
+                        val s = decodeHtmlEntities(el.jsonPrimitive.contentOrNull)
+                        if (s.isNotBlank()) out.add(s)
                     }
                 }
-                picked.ifBlank { downloadLinks.last().url }
             }
-            else -> ""
+            is JsonObject -> {
+                out.addAll(extractTagNames(element["moods"]))
+                out.addAll(extractTagNames(element["genres"]))
+                out.addAll(extractTagNames(element["results"]))
+            }
+            else -> {}
         }
-        if (bestStreamUrl.isBlank()) return null
-
-        return SongTrack(
-            id = id,
-            title = title,
-            artist = artistName.ifBlank { "Unknown Artist" },
-            artistId = primaryArtistId,
-            album = albumName,
-            albumId = albumId,
-            artworkUrl = artworkUrl,
-            durationSec = durationSec,
-            streamUrl = bestStreamUrl,
-            downloadLinks = downloadLinks,
-            year = year,
-            language = language
-        )
+        return out.distinct()
     }
 
     private fun parseSaavnAlbumSummary(obj: JsonObject): AlbumSummary? {
@@ -869,12 +1296,12 @@ class MusicApiClient(context: Context) {
                             o["url"]?.jsonPrimitive?.contentOrNull
                                 ?: o["link"]?.jsonPrimitive?.contentOrNull
                         )
-                        if (u.isNotBlank()) DownloadLink(q, u) else null
+                        if (u.isNotBlank() && !SongTrack.isPreviewOnlyUrl(u)) DownloadLink(q, u) else null
                     }
                 }
                 else -> {
                     val u = forceHttps(element.jsonPrimitive.contentOrNull)
-                    if (u.isNotBlank()) listOf(DownloadLink("320kbps", u)) else emptyList()
+                    if (u.isNotBlank() && !SongTrack.isPreviewOnlyUrl(u)) listOf(DownloadLink("320kbps", u)) else emptyList()
                 }
             }
         } catch (_: Exception) {

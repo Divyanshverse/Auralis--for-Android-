@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.CachedHomeMixSnapshot
 import com.example.data.CustomPlaylistModel
 import com.example.data.DownloadedSongEntity
 import com.example.data.FeedbackReportEntity
@@ -20,6 +21,8 @@ import com.example.model.AlbumSummary
 import com.example.model.ArtistRadioData
 import com.example.model.ArtistSummary
 import com.example.model.AudioQualityOption
+import com.example.model.BrowseVibeSpec
+import com.example.model.BrowseVibeSpecs
 import com.example.model.DailyMixCardData
 import com.example.model.DiscoverWeeklyData
 import com.example.model.DiscoveryLanguage
@@ -30,6 +33,8 @@ import com.example.model.SleepTimerOption
 import com.example.model.SongTrack
 import com.example.model.SoundPreset
 import com.example.model.TimeOfDayMixData
+import com.example.model.TimeOfDaySlot
+import com.example.network.MirrorHealthStatus
 import com.example.network.MusicApiClient
 import com.example.network.SearchAllResults
 import com.example.player.AudioCacheSingleton
@@ -202,21 +207,21 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         .flatMapLatest { repository.observeDownloadedSongs(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    // Global Master Admin Data Flows (All Users)
+    // Global Master Admin Data Flows (All Users) — lazy so startup doesn't eagerly query global tables
     val allUsersPlaylists: StateFlow<List<CustomPlaylistModel>> = repository.observeAllUsersPlaylists()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allLikedSongEntities: StateFlow<List<LikedSongEntity>> = repository.observeAllLikedSongEntities()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allListeningStats: StateFlow<List<ListeningStatsEntity>> = repository.observeAllListeningStats()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allDownloadedEntities: StateFlow<List<DownloadedSongEntity>> = repository.observeAllDownloadedSongs()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allFeedbackReports: StateFlow<List<FeedbackReportEntity>> = repository.observeAllFeedbackReports()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Downloading IDs in progress
     private val _downloadingSongIds = MutableStateFlow<Set<String>>(emptySet())
@@ -321,17 +326,32 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
     val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
 
     init {
-        viewModelScope.launch {
-            repository.ensureGuestAccountInitialized()
-            refreshCacheSize()
-        }
         setupPlayerCallbacks()
         observeNetworkConnectivity()
         observePreferencesSyncToPlayer()
         observeDebouncedSearch()
         observeCurrentTrackForLyrics()
+        // Start fast parallel Home loading immediately on launch (no blocking housekeeping ahead of it)
         loadInitialDiscoveryAndMixes()
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.ensureGuestAccountInitialized()
+            // Defer non-critical disk/network housekeeping so first Home shelf gets full bandwidth
+            delay(2500L)
+            refreshCacheSize()
+            upgradeSavedLegacyPreviewTracks(activeUserId.value)
+        }
     }
+
+    private fun upgradeSavedLegacyPreviewTracks(userId: String) {
+        viewModelScope.launch {
+            val upgraded = repository.upgradeSavedPreviewTracksForUser(userId, apiClient)
+            if (upgraded > 0) {
+                showToast("Upgraded $upgraded saved 30s track${if (upgraded == 1) "" else "s"} to full songs")
+            }
+        }
+    }
+
+    fun getMirrorHealthStatuses(): List<MirrorHealthStatus> = apiClient.getMirrorHealthStatuses()
 
     private fun setupPlayerCallbacks() {
         PulseBeatPlayerManager.resolveOfflineFileCallback = { songId ->
@@ -345,8 +365,42 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
+        PulseBeatPlayerManager.onTrackPlayedOver60Percent = { track ->
+            viewModelScope.launch {
+                repository.recordTasteSignal(
+                    userId = activeUserId.value,
+                    artistName = track.artist,
+                    language = track.language,
+                    trackId = track.id,
+                    delta = 3
+                )
+            }
+        }
+
         PulseBeatPlayerManager.onTrackSkippedEarly = { skippedTrack ->
             earlySkippedIds.value = (earlySkippedIds.value + skippedTrack.id).toList().takeLast(100).toSet()
+            viewModelScope.launch {
+                repository.recordTasteSignal(
+                    userId = activeUserId.value,
+                    artistName = skippedTrack.artist,
+                    language = skippedTrack.language,
+                    trackId = skippedTrack.id,
+                    delta = -3,
+                    addSkipCooldown = true
+                )
+            }
+        }
+
+        PulseBeatPlayerManager.onResolveStreamFallback = { failedTrack, isPreviewUpgrade, forceSearchReplacement ->
+            val resolved = apiClient.refreshFullStreamTrack(failedTrack, forceSearchReplacement = forceSearchReplacement)
+            if (resolved != null && !resolved.isPreviewClip() && isPreviewUpgrade) {
+                repository.replaceTrackEverywhereForUser(activeUserId.value, failedTrack.id, resolved)
+            }
+            resolved
+        }
+
+        PulseBeatPlayerManager.onStreamRecoveryMessage = { message ->
+            showToast(message)
         }
 
         PulseBeatPlayerManager.onQueueNearEnd = { currentTrack ->
@@ -358,36 +412,46 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
                     val cooldownRecent = withContext(Dispatchers.IO) {
                         repository.getRecentCooldownSongs(uid, 60)
                     }
+                    val tasteWeights = withContext(Dispatchers.IO) {
+                        repository.getTasteWeightsNow(uid)
+                    }
                     val cooldownIds = AuralisRecommendationEngine.buildCooldownIds(
                         recentEntities = cooldownRecent,
-                        earlySkippedIds = earlySkippedIds.value
+                        earlySkippedIds = earlySkippedIds.value,
+                        persistedSkipCooldowns = tasteWeights.skipCooldownUntilMs
                     )
 
-                    // Gather suggestions from current track + up to 2 distinct artists in recent queue
-                    val extraSeedTracks = currentQueue.takeLast(8)
-                        .filter { it.id != currentTrack.id && !it.isLocal }
-                        .distinctBy { AuralisRecommendationEngine.normalizeArtist(it.artist).lowercase() }
-                        .take(2)
+                    // Seed radio from 3-4 recent non-skipped tracks + a fresh chart/trending slice
+                    val seedTracks = buildList {
+                        add(currentTrack)
+                        currentQueue.asReversed()
+                            .filter { it.id != currentTrack.id && !it.isLocal && it.id !in earlySkippedIds.value }
+                            .distinctBy { AuralisRecommendationEngine.normalizeArtist(it.artist).lowercase() }
+                            .take(3)
+                            .forEach { add(it) }
+                    }.take(4)
 
-                    val rawCandidates = coroutineScope {
-                        val mainDef = async { apiClient.getSongSuggestions(currentTrack.id, currentTrack.artist) }
-                        val extraDefs = extraSeedTracks.map { seed ->
+                    val (tasteCandidates, trendingCandidates) = coroutineScope {
+                        val sugDefs = seedTracks.map { seed ->
                             async { apiClient.getSongSuggestions(seed.id, seed.artist) }
                         }
-                        val all = mutableListOf<SongTrack>()
-                        all.addAll(mainDef.await())
-                        extraDefs.forEach { all.addAll(it.await()) }
-                        all
+                        val trendingDef = async { apiClient.fetchTrendingSongs() }
+                        val allSuggestions = mutableListOf<SongTrack>()
+                        sugDefs.forEach { allSuggestions.addAll(it.await()) }
+                        allSuggestions to trendingDef.await()
                     }
 
                     val prefs = userPreferences.value
                     val seed = AuralisRecommendationEngine.dailySeed(prefs.discoveryRotationSalt) + currentQueue.size
-                    val smartBatch = AuralisRecommendationEngine.interleaveAndDedupe(
-                        tracks = rawCandidates,
+                    val smartBatch = AuralisRecommendationEngine.blendTasteAndTrending(
+                        tasteCandidates = tasteCandidates,
+                        trendingCandidates = trendingCandidates,
                         cooldownIds = cooldownIds,
                         earlySkippedIds = earlySkippedIds.value,
+                        tasteWeights = tasteWeights,
+                        preferredLanguages = prefs.selectedLanguages,
                         seed = seed,
-                        maxResults = 15,
+                        maxResults = 16,
                         excludeIds = existingIds
                     )
                     if (smartBatch.isNotEmpty()) {
@@ -466,6 +530,7 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
             activeUserId.collectLatest { uid ->
                 if (lastLoadedUserId != null && lastLoadedUserId != uid) {
                     earlySkippedIds.value = emptySet()
+                    upgradeSavedLegacyPreviewTracks(uid)
                     loadInitialDiscoveryAndMixes(forceRefresh = false)
                 }
                 lastLoadedUserId = uid
@@ -476,7 +541,7 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
     private fun observeDebouncedSearch() {
         viewModelScope.launch {
             _searchQuery
-                .debounce(350L)
+                .debounce(300L)
                 .distinctUntilChanged()
                 .collectLatest { query ->
                     searchLoadMoreJob?.cancel()
@@ -489,18 +554,23 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     _isSearching.value = true
                     val results = coroutineScope {
-                        val songsDef = async { apiClient.searchSongsPaginated(trimmed, page = 0, limit = 40) }
+                        val songsDef = async { apiClient.searchSongsPaginated(trimmed, page = 0, limit = 25) }
                         val albumsDef = async { apiClient.searchAlbumsPaginated(trimmed, page = 0, limit = 40) }
                         val artistsDef = async { apiClient.searchArtistsPaginated(trimmed, page = 0, limit = 40) }
-                        val playlistsDef = async { apiClient.searchPlaylistsPaginated(trimmed, page = 0, limit = 40) }
+                        val playlistsDef = async { apiClient.searchPlaylistsPaginated(trimmed, page = 0, limit = 10) }
 
                         val songsPage0 = songsDef.await()
                         val albumsPage0 = albumsDef.await()
                         val artistsPage0 = artistsDef.await()
                         val playlistsPage0 = playlistsDef.await()
 
+                        val rankedSongs = com.example.network.SearchRanker.rankSongs(
+                            query = trimmed,
+                            songs = songsPage0.items.distinctBy { it.id }
+                        )
+
                         SearchAllResults(
-                            songs = songsPage0.items.distinctBy { it.id },
+                            songs = rankedSongs,
                             songsTotal = songsPage0.total,
                             songsPage = 0,
                             songsHasMore = songsPage0.hasMore,
@@ -620,7 +690,20 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun loadInitialDiscoveryAndMixes(forceRefresh: Boolean = false) {
+    /**
+     * Full fast parallel Home loader:
+     * - Shows existing skeleton placeholders immediately on frame 0 (no blocking DB waits).
+     * - Hydrates cached Home snapshot in parallel for instant warm-start content without blocking HTTP.
+     * - Launches all 6 earlier Home discovery sections concurrently against the racing
+     *   `saavnx.vercel.app` ↔ `saavn.sumit.co` mirror client (with Audius backup):
+     *   1) 5 Mood & Activity shelves
+     *   2) 4 Time-of-Day dynamic mixes
+     *   3) Curated remote playlists
+     *   4) Artist radios with live artwork lookup
+     *   5) Discover Weekly hidden gems
+     *   6) Daily Mixes & multi-artist blends
+     */
+    fun loadInitialDiscoveryAndMixes(forceRefresh: Boolean = false, expandShelves: Boolean = true) {
         discoveryJob?.cancel()
         discoveryJob = viewModelScope.launch {
             if (forceRefresh) {
@@ -631,92 +714,244 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
             val stats = listeningStats.value
             val liked = likedSongs.value
             val recent = recentSongs.value
-            val cooldownRecent = withContext(Dispatchers.IO) { repository.getRecentCooldownSongs(uid, 60) }
-            val cooldownIds = AuralisRecommendationEngine.buildCooldownIds(cooldownRecent, earlySkippedIds.value)
             val seed = AuralisRecommendationEngine.dailySeed(prefs.discoveryRotationSalt)
 
-            // 1. Plan & launch rotating Mood & Activity shelves
             val shelfSpecs = AuralisRecommendationEngine.planMoodActivityShelves(
                 selectedLanguages = prefs.selectedLanguages,
                 selectedMoods = prefs.selectedMoods,
                 seed = seed
             )
-            _discoveryCarousels.value = shelfSpecs.map { spec ->
-                DiscoveryCarousel(spec.id, spec.title, spec.subtitle, spec.query, isLoading = true)
+
+            // 0. Show skeletons IMMEDIATELY before any disk or network I/O
+            if (_discoveryCarousels.value.isEmpty() || forceRefresh) {
+                _discoveryCarousels.value = shelfSpecs.map { spec ->
+                    DiscoveryCarousel(spec.id, spec.title, spec.subtitle, spec.query, isLoading = true)
+                }
             }
-            shelfSpecs.forEachIndexed { index, spec ->
+            if (_discoverWeekly.value == null || forceRefresh) {
+                _isLoadingDiscoverWeekly.value = true
+            }
+            if (_dailyMixes.value.isEmpty() || forceRefresh) {
+                _isLoadingDailyMix.value = true
+            }
+            if (forceRefresh) {
+                _timeOfDayMixes.value = emptyList()
+            }
+
+            // Prepare taste & cooldown state in parallel so network calls start with zero delay
+            val cooldownAndTasteDeferred = async(Dispatchers.IO) {
+                val cooldownRecent = repository.getRecentCooldownSongs(uid, 60)
+                val tasteWeights = repository.getTasteWeightsNow(uid)
+                val cooldownIds = AuralisRecommendationEngine.buildCooldownIds(
+                    recentEntities = cooldownRecent,
+                    earlySkippedIds = earlySkippedIds.value,
+                    persistedSkipCooldowns = tasteWeights.skipCooldownUntilMs
+                )
+                cooldownIds to tasteWeights
+            }
+
+            // Track whether we received any live songs so we only drop cached fallback when live succeeds
+            var savedLiveSongsForSnapshot = false
+            var latestLiveSongsForSnapshot: List<SongTrack> = emptyList()
+
+            // 1. Instant cached snapshot hydration in parallel (does NOT block network calls)
+            if (!forceRefresh) {
                 launch {
-                    val pageRes = apiClient.searchSongsPaginated(spec.query, page = spec.pageIndex, limit = 30)
-                    val raw = pageRes.items.ifEmpty {
-                        apiClient.searchSongsPaginated(spec.query, page = 0, limit = 30).items
-                    }
-                    val ranked = AuralisRecommendationEngine.interleaveAndDedupe(
-                        tracks = raw,
-                        cooldownIds = cooldownIds,
-                        earlySkippedIds = earlySkippedIds.value,
-                        seed = seed + index * 17,
-                        maxResults = 24
-                    )
-                    val updated = _discoveryCarousels.value.toMutableList()
-                    if (index in updated.indices && updated[index].id == spec.id) {
-                        updated[index] = updated[index].copy(songs = ranked, isLoading = false)
-                        _discoveryCarousels.value = updated
+                    val cached = withContext(Dispatchers.IO) { repository.getCachedHomeSnapshot(uid) }
+                    if (cached != null) {
+                        val hasAnyLiveShelfSongs = _discoveryCarousels.value.any {
+                            it.id != "editorial_trending" && it.songs.isNotEmpty()
+                        }
+                        if (!hasAnyLiveShelfSongs && cached.trendingSongs.isNotEmpty()) {
+                            val quickCached = cached.trendingSongs.filter { !it.isPreviewClip() }.take(24)
+                            if (quickCached.isNotEmpty() && _discoveryCarousels.value.none { it.id == "editorial_trending" }) {
+                                val cachedShelf = DiscoveryCarousel(
+                                    id = "editorial_trending",
+                                    title = "Trending Now",
+                                    subtitle = "Cached full tracks · updating live",
+                                    query = "",
+                                    songs = quickCached,
+                                    isLoading = false
+                                )
+                                _discoveryCarousels.value = listOf(cachedShelf) + _discoveryCarousels.value
+                            }
+                        }
+                        if (_curatedPlaylists.value.isEmpty() && cached.trendingPlaylists.isNotEmpty()) {
+                            _curatedPlaylists.value = cached.trendingPlaylists
+                        }
                     }
                 }
             }
 
-            // 2. Time-of-Day Dynamic Mixes
-            launch {
-                val timeSpecs = AuralisRecommendationEngine.planTimeOfDayMixQueries(
-                    selectedLanguages = prefs.selectedLanguages,
-                    seed = seed
-                )
-                val built = coroutineScope {
-                    timeSpecs.mapIndexed { idx, (slot, query, subtitle) ->
-                        async {
-                            val raw = apiClient.searchSongsPaginated(query, page = (seed + idx) % 2, limit = 25).items
-                                .ifEmpty { apiClient.searchSongs(query, limit = 25) }
-                            val tracks = AuralisRecommendationEngine.interleaveAndDedupe(
+            // 2. Mood & Activity shelves (Phase A: first 2 immediately, Phase B: remaining 3 after 250ms)
+            val shelfJobs = shelfSpecs.mapIndexed { index, spec ->
+                launch {
+                    if (index >= 2) {
+                        delay(250L)
+                    }
+                    val pageRes = apiClient.searchSongsPaginated(
+                        spec.query,
+                        page = spec.pageIndex,
+                        limit = 25,
+                        allowAudiusGapFill = false
+                    )
+                    val raw = pageRes.items.ifEmpty {
+                        if (spec.pageIndex > 0) {
+                            apiClient.searchSongsPaginated(
+                                spec.query,
+                                page = 0,
+                                limit = 25,
+                                allowAudiusGapFill = false
+                            ).items
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    val (cooldownIds, tasteWeights) = cooldownAndTasteDeferred.await()
+                    val skippedIdsSnapshot = earlySkippedIds.value
+                    val ranked = withContext(Dispatchers.Default) {
+                        if (index == 0) {
+                            AuralisRecommendationEngine.blendTasteAndTrending(
+                                tasteCandidates = liked + recent,
+                                trendingCandidates = raw,
+                                cooldownIds = cooldownIds,
+                                earlySkippedIds = skippedIdsSnapshot,
+                                tasteWeights = tasteWeights,
+                                preferredLanguages = prefs.selectedLanguages,
+                                seed = seed + index * 17,
+                                maxResults = 24
+                            ).ifEmpty { raw }
+                        } else {
+                            AuralisRecommendationEngine.interleaveAndDedupe(
                                 tracks = raw,
                                 cooldownIds = cooldownIds,
-                                earlySkippedIds = earlySkippedIds.value,
-                                seed = seed + 300 + idx,
-                                maxResults = 20
+                                earlySkippedIds = skippedIdsSnapshot,
+                                seed = seed + index * 17,
+                                maxResults = 24
                             )
-                            TimeOfDayMixData(
+                        }
+                    }
+
+                    val currentList = _discoveryCarousels.value.toMutableList()
+                    val pos = currentList.indexOfFirst { it.id == spec.id }
+                    if (pos >= 0) {
+                        currentList[pos] = currentList[pos].copy(songs = ranked, isLoading = false)
+                    } else {
+                        currentList.add(
+                            DiscoveryCarousel(spec.id, spec.title, spec.subtitle, spec.query, songs = ranked, isLoading = false)
+                        )
+                    }
+                    // Drop temporary cached banner once a live shelf has real songs
+                    if (ranked.isNotEmpty()) {
+                        currentList.removeAll { it.id == "editorial_trending" }
+                    }
+                    _discoveryCarousels.value = currentList
+
+                    if (ranked.isNotEmpty() && !savedLiveSongsForSnapshot) {
+                        savedLiveSongsForSnapshot = true
+                        latestLiveSongsForSnapshot = ranked
+                        withContext(Dispatchers.IO) {
+                            repository.saveCachedHomeSnapshot(
+                                uid,
+                                CachedHomeMixSnapshot(
+                                    trendingSongs = ranked,
+                                    trendingPlaylists = _curatedPlaylists.value,
+                                    savedAtMs = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Ensure no skeleton spins forever if all shelves return empty offline
+            launch {
+                shelfJobs.forEach { it.join() }
+                if (_discoveryCarousels.value.any { it.isLoading }) {
+                    _discoveryCarousels.value = _discoveryCarousels.value.map { carousel ->
+                        if (carousel.isLoading && carousel.songs.isEmpty()) {
+                            carousel.copy(isLoading = false)
+                        } else carousel
+                    }
+                }
+            }
+
+            // 3. Time-of-Day Dynamic Mixes (Phase A: current slot immediately, Phase B: others after 250ms)
+            launch {
+                val todPlan = AuralisRecommendationEngine.planTimeOfDayMixQueries(prefs.selectedLanguages, seed)
+                val slotOrder = todPlan.map { it.first }
+                val readyMap = mutableMapOf<TimeOfDaySlot, TimeOfDayMixData>()
+                val todJobs = todPlan.mapIndexed { idx, (slot, query, subtitle) ->
+                    launch {
+                        if (idx > 0) {
+                            delay(250L)
+                        }
+                        val raw = apiClient.searchSongsPaginated(
+                            query,
+                            page = 0,
+                            limit = 22,
+                            allowAudiusGapFill = false
+                        ).items
+                        if (raw.isNotEmpty()) {
+                            val (cooldownIds, _) = cooldownAndTasteDeferred.await()
+                            val skippedIdsSnapshot = earlySkippedIds.value
+                            val ranked = withContext(Dispatchers.Default) {
+                                AuralisRecommendationEngine.interleaveAndDedupe(
+                                    tracks = raw,
+                                    cooldownIds = cooldownIds,
+                                    earlySkippedIds = skippedIdsSnapshot,
+                                    seed = seed + idx * 31,
+                                    maxResults = 18
+                                ).ifEmpty { raw.take(18) }
+                            }
+                            readyMap[slot] = TimeOfDayMixData(
                                 slot = slot,
                                 isCurrentNow = idx == 0,
                                 subtitle = subtitle,
-                                tracks = tracks
+                                tracks = ranked
                             )
+                            _timeOfDayMixes.value = slotOrder.mapNotNull { readyMap[it] }
                         }
-                    }.map { it.await() }.filter { it.tracks.isNotEmpty() }
+                    }
                 }
-                if (built.isNotEmpty()) {
-                    _timeOfDayMixes.value = built
-                }
+                todJobs.forEach { it.join() }
             }
 
-            // 3. Curated Remote Playlists
+            // 4. Curated Remote Playlists (Phase A: immediate)
             launch {
-                val plQueries = AuralisRecommendationEngine.planCuratedPlaylistQueries(
+                val playlistQueries = AuralisRecommendationEngine.planCuratedPlaylistQueries(
                     selectedLanguages = prefs.selectedLanguages,
                     selectedMoods = prefs.selectedMoods,
                     seed = seed
                 )
-                val lists = coroutineScope {
-                    plQueries.map { q -> async { apiClient.searchPlaylists(q, limit = 8) } }
-                        .flatMap { it.await() }
+                val playlists = coroutineScope {
+                    playlistQueries.map { q ->
+                        async { apiClient.searchPlaylists(q, limit = 10) }
+                    }.flatMap { it.await() }
                         .distinctBy { it.id }
-                        .take(15)
+                        .take(18)
                 }
-                if (lists.isNotEmpty()) {
-                    _curatedPlaylists.value = lists
+                if (playlists.isNotEmpty()) {
+                    _curatedPlaylists.value = playlists
+                    withContext(Dispatchers.IO) {
+                        val existingSongs = latestLiveSongsForSnapshot.ifEmpty {
+                            _discoveryCarousels.value.firstOrNull { it.songs.isNotEmpty() }?.songs.orEmpty()
+                        }
+                        repository.saveCachedHomeSnapshot(
+                            uid,
+                            CachedHomeMixSnapshot(
+                                trendingSongs = existingSongs,
+                                trendingPlaylists = playlists,
+                                savedAtMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
                 }
             }
 
-            // 4. Artist Radios (with live artwork resolution)
+            // 5. Artist Radios (Phase B: staggered by 250ms so Phase A gets full CPU/network)
             launch {
+                delay(250L)
                 val radioSpecs = AuralisRecommendationEngine.planArtistRadioSpecs(
                     stats = stats,
                     liked = liked,
@@ -724,31 +959,72 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
                     selectedLanguages = prefs.selectedLanguages,
                     seed = seed
                 )
-                val resolvedRadios = coroutineScope {
-                    radioSpecs.map { spec ->
+                val baseRadios = radioSpecs.map { spec ->
+                    val existingArt = _artistRadios.value.firstOrNull {
+                        it.artistName.equals(spec.artistName, ignoreCase = true) && it.artworkUrl.isNotBlank()
+                    }?.artworkUrl
+                    val trackArt = (liked + recent).firstOrNull {
+                        AuralisRecommendationEngine.normalizeArtist(it.artist).equals(spec.artistName, ignoreCase = true)
+                    }?.artworkUrl.orEmpty()
+                    ArtistRadioData(
+                        artistId = spec.artistId,
+                        artistName = spec.artistName,
+                        artworkUrl = existingArt ?: trackArt,
+                        subtitle = spec.subtitle
+                    )
+                }
+                if (baseRadios.isNotEmpty() && (_artistRadios.value.isEmpty() || forceRefresh)) {
+                    _artistRadios.value = baseRadios
+                }
+                val enriched = coroutineScope {
+                    baseRadios.map { radio ->
                         async {
-                            val found = apiClient.searchArtists(spec.artistName, limit = 1).firstOrNull()
-                            ArtistRadioData(
-                                artistId = spec.artistId.ifBlank { found?.id.orEmpty() },
-                                artistName = found?.name?.takeIf { it.isNotBlank() } ?: spec.artistName,
-                                artworkUrl = found?.artworkUrl.orEmpty(),
-                                subtitle = spec.subtitle
-                            )
+                            if (radio.artworkUrl.isNotBlank() && radio.artistId.isNotBlank()) {
+                                radio
+                            } else {
+                                val found = apiClient.searchArtists(radio.artistName, limit = 1).firstOrNull()
+                                if (found != null) {
+                                    radio.copy(
+                                        artistId = found.id.ifBlank { radio.artistId },
+                                        artworkUrl = found.artworkUrl.ifBlank { radio.artworkUrl }
+                                    )
+                                } else {
+                                    radio
+                                }
+                            }
                         }
                     }.map { it.await() }
                 }
-                if (resolvedRadios.isNotEmpty()) {
-                    _artistRadios.value = resolvedRadios
+                if (enriched.isNotEmpty()) {
+                    _artistRadios.value = enriched
                 }
             }
 
-            // 5. Discover Weekly Hidden Gems (deep pages + suggestion graph excluding liked & recent)
+            // 6. Discover Weekly Hidden Gems (Phase B: staggered by 250ms)
             launch {
-                loadDiscoverWeeklyInternal(stats, liked, recent, prefs.selectedLanguages, prefs.selectedMoods, prefs.discoveryRotationSalt, cooldownIds, seed)
+                delay(250L)
+                val (cooldownIds, _) = cooldownAndTasteDeferred.await()
+                loadDiscoverWeeklyInternal(
+                    stats,
+                    liked,
+                    recent,
+                    prefs.selectedLanguages,
+                    prefs.selectedMoods,
+                    prefs.discoveryRotationSalt,
+                    cooldownIds,
+                    seed
+                )
             }
 
-            // 6. Multi-Artist Blends & Daily Mixes
-            refreshDailyMixes(userInitiated = false)
+            // 7. Multi-Artist Blends & Daily Mixes (Phase B: staggered by 250ms)
+            if (expandShelves) {
+                launch {
+                    delay(250L)
+                    refreshDailyMixes(userInitiated = false)
+                }
+            } else {
+                _isLoadingDailyMix.value = false
+            }
         }
     }
 
@@ -775,8 +1051,19 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         val combined = coroutineScope {
             val deepDefs = plan.queries.map { (q, pageIdx) ->
                 async {
-                    val pageRes = apiClient.searchSongsPaginated(q, page = pageIdx, limit = 25)
-                    pageRes.items.ifEmpty { apiClient.searchSongs(q, limit = 25) }
+                    val pageRes = apiClient.searchSongsPaginated(
+                        q,
+                        page = pageIdx,
+                        limit = 25,
+                        allowAudiusGapFill = false
+                    )
+                    pageRes.items.ifEmpty {
+                        if (pageIdx > 0) {
+                            apiClient.searchSongsPaginated(q, page = 0, limit = 25, allowAudiusGapFill = false).items
+                        } else {
+                            emptyList()
+                        }
+                    }
                 }
             }
             val suggestionSeed = liked.firstOrNull { !it.isLocal } ?: recent.firstOrNull { !it.isLocal }
@@ -788,14 +1075,17 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
             all
         }
 
-        val freshGems = AuralisRecommendationEngine.interleaveAndDedupe(
-            tracks = combined,
-            cooldownIds = cooldownIds,
-            earlySkippedIds = earlySkippedIds.value,
-            seed = seed + 777,
-            maxResults = 25,
-            excludeIds = likedIds
-        )
+        val skippedIdsSnapshot = earlySkippedIds.value
+        val freshGems = withContext(Dispatchers.Default) {
+            AuralisRecommendationEngine.interleaveAndDedupe(
+                tracks = combined,
+                cooldownIds = cooldownIds,
+                earlySkippedIds = skippedIdsSnapshot,
+                seed = seed + 777,
+                maxResults = 25,
+                excludeIds = likedIds
+            )
+        }
         if (freshGems.isNotEmpty()) {
             _discoverWeekly.value = DiscoverWeeklyData(
                 title = "Discover Weekly",
@@ -834,29 +1124,62 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
                 seed = seed
             )
 
+            val skippedIdsSnapshot = earlySkippedIds.value
             val mixes = coroutineScope {
                 specs.mapIndexed { idx, spec ->
                     async {
                         val primaryDef = async {
-                            apiClient.searchSongsPaginated(spec.primaryQuery, page = spec.pageIndex, limit = 20).items
-                                .ifEmpty { apiClient.searchSongs(spec.primaryQuery, limit = 20) }
+                            apiClient.searchSongsPaginated(
+                                spec.primaryQuery,
+                                page = spec.pageIndex,
+                                limit = 20,
+                                allowAudiusGapFill = false
+                            ).items.ifEmpty {
+                                if (spec.pageIndex > 0) {
+                                    apiClient.searchSongsPaginated(
+                                        spec.primaryQuery,
+                                        page = 0,
+                                        limit = 20,
+                                        allowAudiusGapFill = false
+                                    ).items
+                                } else {
+                                    emptyList()
+                                }
+                            }
                         }
                         val secondaryDef = spec.secondaryQuery?.let { sq ->
                             async {
-                                apiClient.searchSongsPaginated(sq, page = spec.pageIndex, limit = 20).items
-                                    .ifEmpty { apiClient.searchSongs(sq, limit = 20) }
+                                apiClient.searchSongsPaginated(
+                                    sq,
+                                    page = spec.pageIndex,
+                                    limit = 20,
+                                    allowAudiusGapFill = false
+                                ).items.ifEmpty {
+                                    if (spec.pageIndex > 0) {
+                                        apiClient.searchSongsPaginated(
+                                            sq,
+                                            page = 0,
+                                            limit = 20,
+                                            allowAudiusGapFill = false
+                                        ).items
+                                    } else {
+                                        emptyList()
+                                    }
+                                }
                             }
                         }
                         val primaryTracks = primaryDef.await()
                         val secondaryTracks = secondaryDef?.await().orEmpty()
                         val merged = primaryTracks + secondaryTracks
-                        val ranked = AuralisRecommendationEngine.interleaveAndDedupe(
-                            tracks = merged,
-                            cooldownIds = cooldownIds,
-                            earlySkippedIds = earlySkippedIds.value,
-                            seed = seed + idx * 13,
-                            maxResults = 24
-                        )
+                        val ranked = withContext(Dispatchers.Default) {
+                            AuralisRecommendationEngine.interleaveAndDedupe(
+                                tracks = merged,
+                                cooldownIds = cooldownIds,
+                                earlySkippedIds = skippedIdsSnapshot,
+                                seed = seed + idx * 13,
+                                maxResults = 24
+                            )
+                        }
                         val secondaryArt = if (spec.isBlend) {
                             secondaryTracks.firstOrNull { it.artworkUrl != primaryTracks.firstOrNull()?.artworkUrl }?.artworkUrl
                                 ?: ranked.getOrNull(1)?.artworkUrl.orEmpty()
@@ -890,7 +1213,7 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
     fun spinFreshRecommendations() {
         viewModelScope.launch {
             repository.incrementDiscoveryRotationSalt(activeUserId.value)
-            loadInitialDiscoveryAndMixes(forceRefresh = false)
+            loadInitialDiscoveryAndMixes(forceRefresh = false, expandShelves = true)
             showToast("Rotated fresh tracks across all shelves")
         }
     }
@@ -898,14 +1221,14 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
     fun toggleTasteLanguage(language: DiscoveryLanguage) {
         viewModelScope.launch {
             repository.toggleTasteLanguage(activeUserId.value, language.key)
-            loadInitialDiscoveryAndMixes(forceRefresh = false)
+            loadInitialDiscoveryAndMixes(forceRefresh = false, expandShelves = true)
         }
     }
 
     fun toggleTasteMood(mood: DiscoveryMood) {
         viewModelScope.launch {
             repository.toggleTasteMood(activeUserId.value, mood.key)
-            loadInitialDiscoveryAndMixes(forceRefresh = false)
+            loadInitialDiscoveryAndMixes(forceRefresh = false, expandShelves = true)
         }
     }
 
@@ -913,7 +1236,7 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             repository.setTasteProfile(activeUserId.value, languages, moods)
             _showTastePickerSheet.value = false
-            loadInitialDiscoveryAndMixes(forceRefresh = false)
+            loadInitialDiscoveryAndMixes(forceRefresh = false, expandShelves = true)
             showToast("Personalized feed updated")
         }
     }
@@ -921,9 +1244,23 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearTasteProfile() {
         viewModelScope.launch {
             repository.setTasteProfile(activeUserId.value, emptySet(), emptySet())
-            loadInitialDiscoveryAndMixes(forceRefresh = false)
+            loadInitialDiscoveryAndMixes(forceRefresh = false, expandShelves = true)
             showToast("Reset taste chips to balanced discovery")
         }
+    }
+
+    /**
+     * Opens a lazy-loaded Browse & Vibes card inside the existing RemotePlaylist detail viewer
+     * WITHOUT overwriting the search input box.
+     */
+    fun openBrowseVibe(vibe: BrowseVibeSpec) {
+        pushDetail(
+            DetailDestination.RemotePlaylist(
+                playlistId = "vibe:${vibe.id}",
+                initialTitle = vibe.title,
+                initialArtwork = ""
+            )
+        )
     }
 
     fun setShowTastePickerSheet(show: Boolean) {
@@ -1062,6 +1399,28 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _isDetailLoading.value = true
             _remotePlaylistDetail.value = PlaylistSummary(id = playlistId, title = initialTitle, artworkUrl = initialArt)
+
+            // Lazy-loaded Browse & Vibes card route (cached 30m/45m via SWR LRU cache)
+            if (playlistId.startsWith("vibe:")) {
+                val vibeId = playlistId.removePrefix("vibe:")
+                val spec = BrowseVibeSpecs.firstOrNull { it.id == vibeId }
+                if (spec != null) {
+                    val tracks = apiClient.fetchVibeTracks(spec)
+                    _remotePlaylistDetail.value = PlaylistSummary(
+                        id = playlistId,
+                        title = spec.title,
+                        subtitle = "${spec.group.title} · ${spec.subtitle}",
+                        artworkUrl = tracks.firstOrNull()?.artworkUrl.orEmpty(),
+                        songCount = tracks.size,
+                        songs = tracks
+                    )
+                    _detailSongsPage.value = 0
+                    _detailSongsHasMore.value = false
+                    _isDetailLoading.value = false
+                    return@launch
+                }
+            }
+
             val full = apiClient.getPlaylistDetailsPaginated(playlistId, page = 0, limit = 100)
             if (full != null && full.songs.isNotEmpty()) {
                 val distinctSongs = full.songs.distinctBy { it.id }
@@ -1177,6 +1536,20 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         PulseBeatPlayerManager.playTrackWithQueue(appContext, track, queueContext)
     }
 
+    // Search click awards +2 local taste weight for the clicked artist & language
+    fun playSearchTrack(track: SongTrack, queueContext: List<SongTrack> = listOf(track)) {
+        viewModelScope.launch {
+            repository.recordTasteSignal(
+                userId = activeUserId.value,
+                artistName = track.artist,
+                language = track.language,
+                trackId = track.id,
+                delta = 2
+            )
+        }
+        PulseBeatPlayerManager.playTrackWithQueue(appContext, track, queueContext)
+    }
+
     fun playShuffleList(tracks: List<SongTrack>) {
         if (tracks.isEmpty()) return
         val shuffled = tracks.shuffled()
@@ -1234,10 +1607,19 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         PulseBeatPlayerManager.moveQueueItem(fromIndex, toIndex)
     }
 
-    // Likes
+    // Likes (+3 local taste weight when liked)
     fun toggleLike(track: SongTrack) {
         viewModelScope.launch {
             val liked = repository.toggleLikeSong(activeUserId.value, track)
+            if (liked) {
+                repository.recordTasteSignal(
+                    userId = activeUserId.value,
+                    artistName = track.artist,
+                    language = track.language,
+                    trackId = track.id,
+                    delta = 3
+                )
+            }
             showToast(if (liked) "Saved to Liked Songs" else "Removed from Liked Songs")
         }
     }

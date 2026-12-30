@@ -1,15 +1,22 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -78,11 +85,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -118,6 +129,8 @@ import com.example.ui.theme.PbTextOnEmerald
 import com.example.ui.theme.PbTextPrimary
 import com.example.ui.theme.PbTextSecondary
 import com.example.ui.theme.computeAmbientPalette
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -436,17 +449,35 @@ fun FullScreenNowPlayingSheet(
                         }
                         else -> {
                             Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.88f)
-                                    .aspectRatio(1f)
-                                    .scale(artworkScale),
+                                modifier = Modifier.fillMaxSize(),
                                 contentAlignment = Alignment.Center
                             ) {
-                                ArtworkWithFallback(
-                                    artworkUrl = track.artworkUrl,
-                                    contentDescription = track.title,
-                                    modifier = Modifier.fillMaxSize(),
-                                    shape = RoundedCornerShape(26.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.88f)
+                                        .aspectRatio(1f)
+                                        .scale(artworkScale),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    ArtworkWithFallback(
+                                        artworkUrl = track.artworkUrl,
+                                        contentDescription = track.title,
+                                        modifier = Modifier.fillMaxSize(),
+                                        shape = RoundedCornerShape(26.dp)
+                                    )
+                                }
+
+                                // Floating Synced Lyrics Overlay with automatic scrolling & highlight animations
+                                FloatingSyncedLyricsOverlay(
+                                    visible = !track.isLocal && lyricsResult?.lines?.isNotEmpty() == true,
+                                    lyricsResult = lyricsResult,
+                                    positionMs = playerState.positionMs,
+                                    isPlaying = playerState.isPlaying,
+                                    onExpand = onToggleLyrics,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth(0.94f)
+                                        .padding(bottom = 10.dp)
                                 )
                             }
                         }
@@ -836,6 +867,129 @@ private fun DualLayerSeekBar(
 }
 
 @Composable
+private fun FloatingSyncedLyricsOverlay(
+    visible: Boolean,
+    lyricsResult: LyricsResult?,
+    positionMs: Long,
+    isPlaying: Boolean,
+    onExpand: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val lines = lyricsResult?.lines.orEmpty()
+    val lookaheadMs = positionMs + 150L
+    val activeIndex = remember(lines, lookaheadMs) {
+        if (lines.isEmpty()) -1
+        else lines.indexOfLast { it.timestampMs <= lookaheadMs }.coerceAtLeast(0)
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "floating_lyrics_pulse")
+    val dotPulseAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "floating_lyrics_dot_alpha"
+    )
+
+    AnimatedVisibility(
+        visible = visible && activeIndex >= 0,
+        enter = fadeIn(tween(260)) + slideInVertically(tween(260)) { it / 2 },
+        exit = fadeOut(tween(200)) + slideOutVertically(tween(200)) { it / 2 },
+        modifier = modifier
+    ) {
+        val currentLineText = lines.getOrNull(activeIndex)?.text.orEmpty()
+        val nextLineText = lines.getOrNull(activeIndex + 1)?.text.orEmpty()
+        val activeColor by animateColorAsState(
+            targetValue = if (isPlaying) PbEmerald else PbTextPrimary,
+            animationSpec = tween(260),
+            label = "floating_line_color"
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            PbDeepChrome.copy(alpha = 0.78f),
+                            PbElevatedCard.copy(alpha = 0.88f)
+                        )
+                    )
+                )
+                .border(1.dp, PbEmerald.copy(alpha = if (isPlaying) 0.38f else 0.18f), RoundedCornerShape(18.dp))
+                .clickable { onExpand() }
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .testTag("floating_synced_lyrics_overlay"),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Subtle pulsing live indicator bar
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        PbEmerald.copy(alpha = if (isPlaying) dotPulseAlpha else 0.45f)
+                    )
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                AnimatedContent(
+                    targetState = activeIndex to currentLineText,
+                    transitionSpec = {
+                        (slideInVertically(tween(300)) { height -> height / 2 } + fadeIn(tween(260))) togetherWith
+                            (slideOutVertically(tween(260)) { height -> -height / 2 } + fadeOut(tween(180)))
+                    },
+                    label = "floating_lyric_active_scroll"
+                ) { (_, text) ->
+                    Text(
+                        text = text,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = activeColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (nextLineText.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    AnimatedContent(
+                        targetState = (activeIndex + 1) to nextLineText,
+                        transitionSpec = {
+                            fadeIn(tween(280)) togetherWith fadeOut(tween(180))
+                        },
+                        label = "floating_lyric_next_preview"
+                    ) { (_, nextText) ->
+                        Text(
+                            text = nextText,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = PbTextSecondary.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
+            Icon(
+                imageVector = Icons.Default.Lyrics,
+                contentDescription = "Expand Synced Lyrics",
+                tint = PbEmerald.copy(alpha = 0.9f),
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun SyncedLyricsPanel(
     lyricsResult: LyricsResult?,
     isLoading: Boolean,
@@ -844,6 +998,7 @@ private fun SyncedLyricsPanel(
     onSeekTo: (Long) -> Unit
 ) {
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
     // Apply +0.15s (+150ms) vocal lookahead
     val lookaheadMs = positionMs + 150L
     val lines = lyricsResult?.lines.orEmpty()
@@ -853,8 +1008,19 @@ private fun SyncedLyricsPanel(
         else lines.indexOfLast { it.timestampMs <= lookaheadMs }.coerceAtLeast(0)
     }
 
-    LaunchedEffect(activeIndex, lyricsResult?.trackId) {
-        if (activeIndex >= 0 && lines.isNotEmpty()) {
+    var userDragging by remember { mutableStateOf(false) }
+
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) {
+            userDragging = true
+        } else if (userDragging) {
+            delay(3500L)
+            userDragging = false
+        }
+    }
+
+    LaunchedEffect(activeIndex, lyricsResult?.trackId, userDragging) {
+        if (!userDragging && activeIndex >= 0 && lines.isNotEmpty()) {
             val scrollTarget = (activeIndex - 2).coerceAtLeast(0)
             listState.animateScrollToItem(scrollTarget)
         }
@@ -927,32 +1093,126 @@ private fun SyncedLyricsPanel(
                 }
             }
             else -> {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 48.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    itemsIndexed(lines, key = { idx, line -> "${idx}_${line.timestampMs}" }) { idx, line ->
-                        val isActive = idx == activeIndex
-                        val isPast = idx < activeIndex
-                        val textColor = when {
-                            isActive -> PbEmerald
-                            isPast -> PbTextDim
-                            else -> PbTextSecondary
+                Box(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 56.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        itemsIndexed(lines, key = { idx, line -> "${idx}_${line.timestampMs}" }) { idx, line ->
+                            val isActive = idx == activeIndex
+                            val isPast = idx < activeIndex
+                            val textColor by animateColorAsState(
+                                targetValue = when {
+                                    isActive -> PbEmerald
+                                    isPast -> PbTextDim
+                                    else -> PbTextSecondary
+                                },
+                                animationSpec = tween(260),
+                                label = "lyric_line_color_$idx"
+                            )
+                            val lineAlpha by animateFloatAsState(
+                                targetValue = when {
+                                    isActive -> 1.0f
+                                    isPast -> 0.52f
+                                    else -> 0.82f
+                                },
+                                animationSpec = tween(260),
+                                label = "lyric_line_alpha_$idx"
+                            )
+                            val lineScale by animateFloatAsState(
+                                targetValue = if (isActive) 1.03f else 0.98f,
+                                animationSpec = spring(dampingRatio = 0.75f, stiffness = 360f),
+                                label = "lyric_line_scale_$idx"
+                            )
+                            val barAlpha by animateFloatAsState(
+                                targetValue = if (isActive) 1.0f else 0f,
+                                animationSpec = tween(240),
+                                label = "lyric_bar_alpha_$idx"
+                            )
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (isActive) PbEmeraldSubtle.copy(alpha = 0.55f) else Color.Transparent
+                                    )
+                                    .clickable {
+                                        userDragging = false
+                                        onSeekTo(line.timestampMs)
+                                    }
+                                    .padding(vertical = 6.dp, horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(if (isActive) 22.dp else 14.dp)
+                                        .alpha(barAlpha)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(PbEmerald)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = line.text,
+                                    fontSize = if (isActive) 21.sp else 17.sp,
+                                    lineHeight = if (isActive) 28.sp else 24.sp,
+                                    fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    color = textColor,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .graphicsLayer {
+                                            scaleX = lineScale
+                                            scaleY = lineScale
+                                            alpha = lineAlpha
+                                            transformOrigin = TransformOrigin(0f, 0.5f)
+                                        }
+                                )
+                            }
                         }
-                        Text(
-                            text = line.text,
-                            fontSize = if (isActive) 21.sp else 17.sp,
-                            lineHeight = if (isActive) 28.sp else 24.sp,
-                            fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
-                            color = textColor,
+                    }
+
+                    // Floating "Sync to Live" button when user scrolls away manually
+                    AnimatedVisibility(
+                        visible = userDragging && activeIndex >= 0,
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 2 },
+                        exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 6.dp)
+                    ) {
+                        Row(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onSeekTo(line.timestampMs) }
-                                .padding(vertical = 4.dp, horizontal = 6.dp)
-                        )
+                                .clip(RoundedCornerShape(50))
+                                .background(PbDeepChrome.copy(alpha = 0.92f))
+                                .border(1.dp, PbEmerald.copy(alpha = 0.6f), RoundedCornerShape(50))
+                                .clickable {
+                                    userDragging = false
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem((activeIndex - 2).coerceAtLeast(0))
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                                .testTag("lyrics_resync_button"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lyrics,
+                                contentDescription = "Sync to Live Lyrics",
+                                tint = PbEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Sync to Live",
+                                fontFamily = JetBrainsMono,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = PbEmerald
+                            )
+                        }
                     }
                 }
             }

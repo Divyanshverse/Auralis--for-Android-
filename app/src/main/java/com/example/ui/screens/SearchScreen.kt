@@ -57,6 +57,9 @@ import com.example.model.PlaylistSummary
 import com.example.model.SongTrack
 import com.example.network.SearchAllResults
 import com.example.ui.components.ArtworkWithFallback
+import com.example.model.BrowseVibeSpec
+import com.example.model.BrowseVibeSpecs
+import com.example.model.VibeGroup
 import com.example.ui.components.FallbackIconType
 import com.example.ui.components.PulsingSkeletonBox
 import com.example.ui.components.SongRowItem
@@ -72,23 +75,6 @@ import com.example.ui.theme.PbTextOnEmerald
 import com.example.ui.theme.PbTextPrimary
 import com.example.ui.theme.PbTextSecondary
 import com.example.viewmodel.SearchFilterCategory
-
-private data class VibeCardSpec(
-    val title: String,
-    val subtitle: String,
-    val query: String,
-    val startColor: Color,
-    val endColor: Color
-)
-
-private val CuratedVibeCards = listOf(
-    VibeCardSpec("Trending Hindi", "Chartbusters & New Releases", "Trending Hindi Songs", Color(0x551DB954), Color(0x2210582E)),
-    VibeCardSpec("Top English Hits", "Global Pop & Billboard Favorites", "Top English Hits", Color(0x553B82F6), Color(0x221D4ED8)),
-    VibeCardSpec("Lofi Chill", "Study, Coding & Late Night Beats", "Lofi Chill Beats", Color(0x55EC4899), Color(0x229D174D)),
-    VibeCardSpec("Workout & Electronic", "High-BPM Gym & EDM Anthems", "Workout Electronic EDM", Color(0x55F59E0B), Color(0x22B45309)),
-    VibeCardSpec("Punjabi Hits", "Bhangra, Hip-Hop & Drive Vibes", "Trending Punjabi Hits", Color(0x5510B981), Color(0x22047857)),
-    VibeCardSpec("90s Nostalgia", "Evergreen Golden Melodies", "90s Evergreen Hindi Classics", Color(0x550EA5E9), Color(0x220369A1))
-)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -114,7 +100,8 @@ fun SearchScreen(
     onOpenTrackMenu: (SongTrack) -> Unit,
     onOpenAlbum: (AlbumSummary) -> Unit,
     onOpenArtist: (ArtistSummary) -> Unit,
-    onOpenPlaylist: (PlaylistSummary) -> Unit
+    onOpenPlaylist: (PlaylistSummary) -> Unit,
+    onOpenVibe: (BrowseVibeSpec) -> Unit
 ) {
     val resultsListState = rememberLazyListState()
 
@@ -142,7 +129,7 @@ fun SearchScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 350ms debounced Search Input Bar
+        // 300ms debounced Search Input Bar
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -280,54 +267,83 @@ fun SearchScreen(
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
-                        text = "Instant curated soundscapes with one tap",
+                        text = "22 curated modes loaded only when you tap",
                         style = MaterialTheme.typography.bodySmall,
                         color = PbTextMuted
                     )
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                 }
 
-                val rows = CuratedVibeCards.chunked(2)
-                items(rows) { pair ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        pair.forEach { card ->
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(104.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(PbElevatedCard)
-                                    .background(Brush.linearGradient(listOf(card.startColor, card.endColor)))
-                                    .border(1.dp, PbCardBorder, RoundedCornerShape(16.dp))
-                                    .springPressClickable { onQueryChange(card.query) }
-                                    .padding(14.dp)
-                                    .testTag("vibe_card_${card.title}")
-                            ) {
-                                Column(
-                                    modifier = Modifier.fillMaxSize(),
-                                    verticalArrangement = Arrangement.SpaceBetween
+                VibeGroup.entries.forEach { group ->
+                    val groupCards = BrowseVibeSpecs.filter { it.group == group }
+                    item(key = "vibe_group_header_${group.name}") {
+                        Text(
+                            text = group.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = PbTextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = group.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PbTextMuted
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
+                    val rows = groupCards.chunked(2)
+                    items(rows, key = { pair -> "vibe_row_${pair.first().id}" }) { pair ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            pair.forEach { card ->
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(104.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(PbElevatedCard)
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(Color(card.startColorHex), Color(card.endColorHex))
+                                            )
+                                        )
+                                        .border(1.dp, PbCardBorder, RoundedCornerShape(16.dp))
+                                        .springPressClickable { onOpenVibe(card) }
+                                        .padding(14.dp)
+                                        .testTag("vibe_card_${card.id}")
                                 ) {
-                                    Text(
-                                        text = card.title,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = PbTextPrimary,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
-                                    Text(
-                                        text = card.subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = PbTextSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = card.title,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = PbTextPrimary,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                        Text(
+                                            text = card.subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = PbTextSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
+                    }
+
+                    item(key = "vibe_group_space_${group.name}") {
+                        Spacer(modifier = Modifier.height(8.dp))
                     }
                 }
 

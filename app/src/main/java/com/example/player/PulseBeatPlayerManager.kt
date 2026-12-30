@@ -69,21 +69,30 @@ object PulseBeatPlayerManager {
     private var progressJob: Job? = null
     private var idleCodecReleaseJob: Job? = null
     private var codecRecoveryJob: Job? = null
+    private var streamRecoveryJob: Job? = null
     private var codecRecoveryAttempts = 0
+    private var streamRecoveryAttempts = 0
     private var crossfadeTriggerLock = false
 
-    // Callbacks back to ViewModel for Wrapped stats, auto-queue, early skips, and end-of-track sleep timer
+    // Callbacks back to ViewModel for Wrapped stats, auto-queue, early skips, taste weights, stream failover, and sleep timer
     var onGenuineListeningMilestone: ((SongTrack, Int) -> Unit)? = null
+    var onTrackPlayedOver60Percent: ((SongTrack) -> Unit)? = null
     var onQueueNearEnd: ((SongTrack) -> Unit)? = null
     var onTrackSkippedEarly: ((SongTrack) -> Unit)? = null
+    var onResolveStreamFallback: (suspend (SongTrack, Boolean, Boolean) -> SongTrack?)? = null
+    var onStreamRecoveryMessage: ((String) -> Unit)? = null
     var onTrackEndedForSleepTimer: (() -> Boolean)? = null
     var resolveOfflineFileCallback: ((String) -> File?)? = null
+
+    // Prevent infinite silent duration-guard loops on genuinely short tracks
+    private val durationGuardAttemptedIds = LinkedHashSet<String>()
 
     // Genuine continuous listening tracker (ignores forward seeks)
     private var trackedSongId: String? = null
     private var accumulatedRealListeningMs: Long = 0L
     private var lastTickPositionMs: Long = 0L
     private var milestoneRecordedForCurrentLoad: Boolean = false
+    private var over60RecordedForCurrentLoad: Boolean = false
 
     fun getOrCreatePlayer(context: Context): ExoPlayer {
         val existing = exoPlayer
@@ -190,8 +199,30 @@ object PulseBeatPlayerManager {
                 )
                 if (playbackState == Player.STATE_READY) {
                     codecRecoveryAttempts = 0
+                    streamRecoveryAttempts = 0
                     if (player.audioSessionId > 0) {
                         audioEffects.bindToAudioSession(player.audioSessionId)
+                    }
+                    // Runtime Media3 duration guard: if CDN returned a truncated <=35s stream while
+                    // expected duration is >60s (or unknown), silently swap to a full-length stream.
+                    val activeTrack = _state.value.currentTrack
+                    if (activeTrack != null && !activeTrack.isLocal) {
+                        val expectedMs = activeTrack.durationSec * 1000L
+                        val isTruncatedStream = duration in 1L..35_000L && (expectedMs > 60_000L || expectedMs == 0L)
+                        if (isTruncatedStream && durationGuardAttemptedIds.add(activeTrack.id)) {
+                            if (durationGuardAttemptedIds.size > 150) {
+                                val first = durationGuardAttemptedIds.firstOrNull()
+                                if (first != null) durationGuardAttemptedIds.remove(first)
+                            }
+                            attemptStreamFailoverRecovery(
+                                failedTrack = activeTrack,
+                                savedPos = 0L,
+                                isPreviewUpgrade = true,
+                                silentSwap = true,
+                                forceSearchReplacement = true
+                            )
+                            return
+                        }
                     }
                 }
                 if (playbackState == Player.STATE_ENDED) {
@@ -206,6 +237,7 @@ object PulseBeatPlayerManager {
                     val newTrack = q[idx]
                     if (newTrack.id != _state.value.currentTrack?.id) {
                         codecRecoveryAttempts = 0
+                        streamRecoveryAttempts = 0
                         resetListeningTracker(newTrack.id)
                         _state.value = _state.value.copy(
                             currentTrack = newTrack,
@@ -213,6 +245,15 @@ object PulseBeatPlayerManager {
                             positionMs = 0L,
                             durationMs = newTrack.durationSec * 1000L
                         )
+                        if (newTrack.isPreviewClip() && durationGuardAttemptedIds.add(newTrack.id)) {
+                            attemptStreamFailoverRecovery(
+                                failedTrack = newTrack,
+                                savedPos = 0L,
+                                isPreviewUpgrade = true,
+                                silentSwap = true,
+                                forceSearchReplacement = true
+                            )
+                        }
                     }
                     if (idx >= q.size - 2) {
                         onQueueNearEnd?.invoke(newTrack)
@@ -261,19 +302,103 @@ object PulseBeatPlayerManager {
                     }
                 }
 
-                // Gracefully advance to next song if a single stream fails after retries
+                // Automatic multi-mirror stream failover for network / HTTP / dead-link errors
+                val failingTrack = _state.value.currentTrack
+                if (failingTrack != null && !failingTrack.isLocal && streamRecoveryAttempts < 2 && onResolveStreamFallback != null) {
+                    attemptStreamFailoverRecovery(
+                        failedTrack = failingTrack,
+                        savedPos = savedPos,
+                        isPreviewUpgrade = failingTrack.isPreviewClip()
+                    )
+                    return
+                }
+
+                // Gracefully advance to next song if all mirrors & retries fail
                 codecRecoveryAttempts = 0
+                streamRecoveryAttempts = 0
                 val q = _state.value.queue
                 val idx = _state.value.currentIndex
                 if (idx + 1 < q.size) {
+                    onStreamRecoveryMessage?.invoke("Skipped unavailable track after mirror retries")
                     skipToNext()
                 } else {
                     _state.value = _state.value.copy(isPlaying = false, isBuffering = false)
+                    onStreamRecoveryMessage?.invoke("Could not stream song right now")
                 }
             }
         })
 
         return player
+    }
+
+    /**
+     * Attempts to resolve a fresh full-length stream URL across healthy mirrors (and Audius fallback),
+     * hot-swapping the active queue item seamlessly without abandoning the user's selected song.
+     */
+    private fun attemptStreamFailoverRecovery(
+        failedTrack: SongTrack,
+        savedPos: Long,
+        isPreviewUpgrade: Boolean,
+        silentSwap: Boolean = isPreviewUpgrade,
+        forceSearchReplacement: Boolean = false
+    ) {
+        val resolver = onResolveStreamFallback ?: return
+        streamRecoveryAttempts++
+        streamRecoveryJob?.cancel()
+        streamRecoveryJob = scope.launch {
+            if (!silentSwap) {
+                _state.value = _state.value.copy(isBuffering = true)
+            }
+            val replacement = try {
+                resolver.invoke(failedTrack, isPreviewUpgrade, forceSearchReplacement)
+            } catch (_: Exception) {
+                null
+            }
+            val current = _state.value.currentTrack
+            if (current == null || current.id != failedTrack.id) return@launch
+
+            if (replacement != null && replacement.streamUrl.isNotBlank() && !replacement.isPreviewClip()) {
+                val p = exoPlayer ?: return@launch
+                val st = _state.value
+                val targetIdx = st.queue.indexOfFirst { it.id == failedTrack.id }
+                val updatedQueue = if (targetIdx >= 0) {
+                    st.queue.toMutableList().also { it[targetIdx] = replacement }
+                } else {
+                    st.queue
+                }
+                val resumePos = if (isPreviewUpgrade) 0L else savedPos.coerceAtLeast(0L)
+                durationGuardAttemptedIds.add(replacement.id)
+                _state.value = st.copy(
+                    currentTrack = replacement,
+                    queue = updatedQueue,
+                    currentIndex = if (targetIdx >= 0) targetIdx else st.currentIndex,
+                    positionMs = resumePos,
+                    durationMs = replacement.durationSec * 1000L,
+                    isBuffering = true
+                )
+                val playIdx = if (targetIdx >= 0) targetIdx else st.currentIndex.coerceAtLeast(0)
+                val items = updatedQueue.map { buildMediaItem(it) }
+                p.setMediaItems(items, playIdx, resumePos)
+                p.prepare()
+                p.play()
+                // Per user preference: silent swap with NO toast for preview/duration upgrades
+                if (!silentSwap) {
+                    onStreamRecoveryMessage?.invoke("Switched mirror · Resuming playback")
+                }
+            } else if (!isPreviewUpgrade) {
+                // Recovery failed for a broken stream: advance gracefully
+                streamRecoveryAttempts = 0
+                val q = _state.value.queue
+                val idx = _state.value.currentIndex
+                if (idx + 1 < q.size) {
+                    onStreamRecoveryMessage?.invoke("Mirror unavailable · Playing next song")
+                    skipToNext()
+                } else {
+                    _state.value = _state.value.copy(isPlaying = false, isBuffering = false)
+                    onStreamRecoveryMessage?.invoke("Could not stream song right now")
+                }
+            }
+        }
     }
 
     /**
@@ -304,6 +429,7 @@ object PulseBeatPlayerManager {
         accumulatedRealListeningMs = 0L
         lastTickPositionMs = 0L
         milestoneRecordedForCurrentLoad = false
+        over60RecordedForCurrentLoad = false
         crossfadeTriggerLock = false
     }
 
@@ -349,6 +475,12 @@ object PulseBeatPlayerManager {
                                 track,
                                 (accumulatedRealListeningMs / 1000L).toInt().coerceAtLeast(10)
                             )
+                        }
+
+                        // Taste weight +3 milestone: genuine playback >60% of track length
+                        if (!over60RecordedForCurrentLoad && dur > 35_000L && accumulatedRealListeningMs >= (dur * 0.60).toLong()) {
+                            over60RecordedForCurrentLoad = true
+                            onTrackPlayedOver60Percent?.invoke(track)
                         }
 
                         // Smooth Crossfade near end of track
@@ -436,7 +568,9 @@ object PulseBeatPlayerManager {
     ) {
         idleCodecReleaseJob?.cancel()
         codecRecoveryJob?.cancel()
+        streamRecoveryJob?.cancel()
         codecRecoveryAttempts = 0
+        streamRecoveryAttempts = 0
 
         val player = getOrCreatePlayer(context)
         ensureForegroundServiceStarted(context)
@@ -459,6 +593,16 @@ object PulseBeatPlayerManager {
         player.setMediaItems(mediaItems, targetIdx, 0L)
         player.prepare()
         player.play()
+
+        if (track.isPreviewClip() && durationGuardAttemptedIds.add(track.id)) {
+            attemptStreamFailoverRecovery(
+                failedTrack = track,
+                savedPos = 0L,
+                isPreviewUpgrade = true,
+                silentSwap = true,
+                forceSearchReplacement = true
+            )
+        }
 
         if (targetIdx >= finalQueue.size - 2) {
             onQueueNearEnd?.invoke(track)
@@ -561,7 +705,8 @@ object PulseBeatPlayerManager {
         val st = _state.value
         if (st.queue.isEmpty()) return
         val departingTrack = st.currentTrack
-        if (departingTrack != null && accumulatedRealListeningMs in 500L..14_999L) {
+        // Early skip threshold (<20s) records negative taste weight (-3) with cooldown
+        if (departingTrack != null && accumulatedRealListeningMs in 500L..19_999L) {
             onTrackSkippedEarly?.invoke(departingTrack)
         }
         val nextIdx = when {

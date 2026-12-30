@@ -45,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -256,8 +257,8 @@ fun PulseBeatAppRoot(
     } else {
         accounts.firstOrNull { it.userId.equals(activeUserId, ignoreCase = true) }
     }
-    val likedSongIds = likedSongs.map { it.id }.toSet()
-    val downloadedSongIds = downloadedEntities.map { it.songId }.toSet()
+    val likedSongIds = remember(likedSongs) { likedSongs.map { it.id }.toSet() }
+    val downloadedSongIds = remember(downloadedEntities) { downloadedEntities.map { it.songId }.toSet() }
     val activeDetail = detailStack.lastOrNull()
 
     BackHandler(enabled = activeDetail != null || selectedTab != BottomNavTab.HOME) {
@@ -485,7 +486,7 @@ fun PulseBeatAppRoot(
                                     onLoadMoreResults = { viewModel.loadMoreSearchResults() },
                                     onRemoveRecentSearch = { viewModel.removeRecentSearchChip(it) },
                                     onClearAllRecentSearches = { viewModel.clearAllRecentSearches() },
-                                    onPlayTrack = { song, q -> viewModel.playTrack(song, q) },
+                                    onPlayTrack = { song, q -> viewModel.playSearchTrack(song, q) },
                                     onToggleLike = { viewModel.toggleLike(it) },
                                     onOpenTrackMenu = { viewModel.openTrackContextMenu(it) },
                                     onOpenAlbum = {
@@ -496,7 +497,8 @@ fun PulseBeatAppRoot(
                                     },
                                     onOpenPlaylist = {
                                         viewModel.pushDetail(DetailDestination.RemotePlaylist(it.id, it.title, it.artworkUrl))
-                                    }
+                                    },
+                                    onOpenVibe = { viewModel.openBrowseVibe(it) }
                                 )
                             }
 
@@ -658,6 +660,7 @@ fun PulseBeatAppRoot(
                 feedbackReports = allFeedbackReports,
                 cacheSizeBytes = cacheSizeBytes,
                 isOffline = isOffline,
+                mirrorStatuses = viewModel.getMirrorHealthStatuses(),
                 onPlayTrack = { song, q -> viewModel.playTrack(song, q) },
                 onPlayStatSong = { stat ->
                     val song = viewModel.repository.statEntityToSongTrack(stat)

@@ -22,22 +22,62 @@ data class SongTrack(
     val downloadLinks: List<DownloadLink> = emptyList(),
     val year: String = "",
     val language: String = "",
+    val playCount: Long = 0L,
     val isLocal: Boolean = false,
     val localUri: String = ""
 ) {
     fun resolveUrlForQuality(preferredKbps: Int): String {
         if (isLocal && localUri.isNotBlank()) return localUri
-        if (downloadLinks.isEmpty()) return streamUrl
-        val targetOrder = when (preferredKbps) {
-            96 -> listOf("96kbps", "48kbps", "160kbps", "320kbps")
-            160 -> listOf("160kbps", "320kbps", "96kbps", "48kbps")
-            else -> listOf("320kbps", "160kbps", "96kbps", "48kbps")
+        val safeLinks = downloadLinks.filter { it.url.isNotBlank() && !isPreviewOnlyUrl(it.url) }
+        if (safeLinks.isNotEmpty()) {
+            val targetOrder = when (preferredKbps) {
+                96 -> listOf("96kbps", "48kbps", "160kbps", "320kbps")
+                160 -> listOf("160kbps", "320kbps", "96kbps", "48kbps")
+                else -> listOf("320kbps", "160kbps", "96kbps", "48kbps")
+            }
+            for (q in targetOrder) {
+                val found = safeLinks.firstOrNull { it.quality.equals(q, ignoreCase = true) }
+                if (found != null) return found.url
+            }
+            return safeLinks.last().url
         }
-        for (q in targetOrder) {
-            val found = downloadLinks.firstOrNull { it.quality.equals(q, ignoreCase = true) && it.url.isNotBlank() }
-            if (found != null) return found.url
+        return if (streamUrl.isNotBlank() && !isPreviewOnlyUrl(streamUrl)) streamUrl else ""
+    }
+
+    /**
+     * Returns true if this non-local track is a 30-second preview clip (any known preview CDN/suffix
+     * or truncated non-local duration under 36 seconds).
+     */
+    fun isPreviewClip(): Boolean {
+        if (isLocal) return false
+        if (id.startsWith("itunes-", ignoreCase = true)) return true
+        if (streamUrl.isNotBlank() && isPreviewOnlyUrl(streamUrl)) return true
+        if (downloadLinks.isNotEmpty() && downloadLinks.none { it.url.isNotBlank() && !isPreviewOnlyUrl(it.url) }) {
+            return true
         }
-        return downloadLinks.lastOrNull { it.url.isNotBlank() }?.url ?: streamUrl
+        return durationSec in 1..35
+    }
+
+    fun isAudiusTrack(): Boolean = id.startsWith("audius-", ignoreCase = true)
+
+    companion object {
+        private val PREVIEW_URL_PATTERNS = listOf(
+            "preview.saavncdn.com",
+            "_96_p.mp4",
+            "audio-ssl.itunes.apple.com",
+            "cdnt-preview.dzcdn.net",
+            "p.scdn.co",
+            "itunes.apple.com",
+            "/preview/"
+        )
+
+        fun isPreviewOnlyUrl(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            val lower = url.lowercase()
+            if (PREVIEW_URL_PATTERNS.any { lower.contains(it) }) return true
+            if (lower.contains("mzstatic.com") && lower.contains("preview")) return true
+            return false
+        }
     }
 }
 
@@ -253,4 +293,63 @@ data class ArtistRadioData(
     val artworkUrl: String,
     val subtitle: String
 )
+
+enum class VibeGroup(val title: String, val subtitle: String) {
+    TRENDING_CHARTS("Trending & Charts", "Live editorial picks & viral movers"),
+    LANGUAGES_REGIONS("Languages & Regions", "Regional hits without locking your feed"),
+    MOODS_ACTIVITIES("Moods & Activities", "Soundtracks for every moment"),
+    GENRES_ERAS("Genres & Eras", "Scenes, sub-genres & timeless classics")
+}
+
+enum class VibeSourceType {
+    TRENDING_SONGS,
+    CHARTS,
+    MOOD_SEARCH,
+    GENRE_SEARCH,
+    TOPIC_SEARCH
+}
+
+data class BrowseVibeSpec(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val group: VibeGroup,
+    val sourceType: VibeSourceType,
+    val query: String,
+    val startColorHex: Long,
+    val endColorHex: Long
+)
+
+val BrowseVibeSpecs: List<BrowseVibeSpec> = listOf(
+    // Trending & Charts (4)
+    BrowseVibeSpec("vibe_trending", "Trending Now", "Hottest full tracks right now", VibeGroup.TRENDING_CHARTS, VibeSourceType.TRENDING_SONGS, "Trending Today", 0x551DB954L, 0x2210582EL),
+    BrowseVibeSpec("vibe_viral", "Viral Hits", "Reels & breakout favorites", VibeGroup.TRENDING_CHARTS, VibeSourceType.CHARTS, "Viral Hits India", 0x55EF4444L, 0x22991B1BL),
+    BrowseVibeSpec("vibe_charts", "Top Charts", "Weekly chart leaders", VibeGroup.TRENDING_CHARTS, VibeSourceType.CHARTS, "Top 50 India", 0x553B82F6L, 0x221D4ED8L),
+    BrowseVibeSpec("vibe_new", "New Releases", "Fresh drops this week", VibeGroup.TRENDING_CHARTS, VibeSourceType.TOPIC_SEARCH, "New Releases Hindi", 0x5510B981L, 0x22047857L),
+
+    // Languages & Regions (7)
+    BrowseVibeSpec("vibe_hindi", "Hindi", "Bollywood & new wave", VibeGroup.LANGUAGES_REGIONS, VibeSourceType.TOPIC_SEARCH, "Trending Hindi", 0x55F97316L, 0x229A3412L),
+    BrowseVibeSpec("vibe_punjabi", "Punjabi", "Fresh Punjabi hits & bass", VibeGroup.LANGUAGES_REGIONS, VibeSourceType.TOPIC_SEARCH, "Trending Punjabi", 0x55EAB308L, 0x22854D0EL),
+    BrowseVibeSpec("vibe_english", "English", "Global pop & charts", VibeGroup.LANGUAGES_REGIONS, VibeSourceType.TOPIC_SEARCH, "Top 50 Global", 0x556366F1L, 0x223730A3L),
+    BrowseVibeSpec("vibe_bhojpuri", "Bhojpuri", "Trending Bhojpuri beats", VibeGroup.LANGUAGES_REGIONS, VibeSourceType.TOPIC_SEARCH, "Bhojpuri Hits", 0x55EC4899L, 0x229D174DL),
+    BrowseVibeSpec("vibe_haryanvi", "Haryanvi", "High-energy Haryanvi jams", VibeGroup.LANGUAGES_REGIONS, VibeSourceType.TOPIC_SEARCH, "Haryanvi Hits", 0x5514B8A6L, 0x22115E59L),
+    BrowseVibeSpec("vibe_dhh", "Desi Hip-Hop", "Bars, trap & underground", VibeGroup.LANGUAGES_REGIONS, VibeSourceType.GENRE_SEARCH, "Desi Hip Hop", 0x55A855F7L, 0x226B21A8L),
+    BrowseVibeSpec("vibe_south", "South Hits", "Tamil, Telugu & Malayalam", VibeGroup.LANGUAGES_REGIONS, VibeSourceType.TOPIC_SEARCH, "Top Tamil Telugu Hits", 0x5506B6D4L, 0x22155E75L),
+
+    // Moods & Activities (6)
+    BrowseVibeSpec("vibe_gym", "Gym", "Heavy bass & PR energy", VibeGroup.MOODS_ACTIVITIES, VibeSourceType.MOOD_SEARCH, "Workout Hits", 0x55DC2626L, 0x227F1D1DL),
+    BrowseVibeSpec("vibe_chill", "Chill", "Easy grooves & unwind", VibeGroup.MOODS_ACTIVITIES, VibeSourceType.MOOD_SEARCH, "Hindi Lofi", 0x550EA5E9L, 0x220369A1L),
+    BrowseVibeSpec("vibe_lofi", "Lo-Fi / Study", "Focus beats & late nights", VibeGroup.MOODS_ACTIVITIES, VibeSourceType.MOOD_SEARCH, "Hindi Lofi", 0x558B5CF6L, 0x225B21B6L),
+    BrowseVibeSpec("vibe_party", "Party", "Club drops & dancefloor", VibeGroup.MOODS_ACTIVITIES, VibeSourceType.MOOD_SEARCH, "Bollywood Party Hits", 0x55F43F5EL, 0x229F1239L),
+    BrowseVibeSpec("vibe_sad", "Sad", "Heartbreak & midnight feels", VibeGroup.MOODS_ACTIVITIES, VibeSourceType.MOOD_SEARCH, "Best Of Sad Songs Hindi", 0x5564748BL, 0x22334155L),
+    BrowseVibeSpec("vibe_roadtrip", "Road Trip", "Highways & open skies", VibeGroup.MOODS_ACTIVITIES, VibeSourceType.MOOD_SEARCH, "Bollywood Road Trip", 0x55F59E0BL, 0x22B45309L),
+
+    // Genres & Eras (5)
+    BrowseVibeSpec("vibe_indie", "Indie India", "Fresh acoustic & alt cuts", VibeGroup.GENRES_ERAS, VibeSourceType.GENRE_SEARCH, "Indie India", 0x5522C55EL, 0x22166534L),
+    BrowseVibeSpec("vibe_phonk", "Phonk", "Drift bass & dark synths", VibeGroup.GENRES_ERAS, VibeSourceType.GENRE_SEARCH, "Phonk Hits", 0x557C3AEDL, 0x224C1D95L),
+    BrowseVibeSpec("vibe_sufi", "Sufi", "Soulful qawwali & mystique", VibeGroup.GENRES_ERAS, VibeSourceType.GENRE_SEARCH, "Sufi Hits", 0x55D97706L, 0x2292400EL),
+    BrowseVibeSpec("vibe_2000s", "2000s Bollywood", "Iconic Y2K soundtracks", VibeGroup.GENRES_ERAS, VibeSourceType.TOPIC_SEARCH, "2000s Bollywood Hits", 0x55FB7185L, 0x22881337L),
+    BrowseVibeSpec("vibe_90s", "90s Classics", "Evergreen golden melodies", VibeGroup.GENRES_ERAS, VibeSourceType.TOPIC_SEARCH, "2000s Bollywood Hits", 0x5538BDF8L, 0x220C4A6EL)
+)
+
 

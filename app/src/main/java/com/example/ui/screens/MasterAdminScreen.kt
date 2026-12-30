@@ -77,6 +77,7 @@ import com.example.data.LikedSongEntity
 import com.example.data.ListeningStatsEntity
 import com.example.data.UserAccountEntity
 import com.example.model.SongTrack
+import com.example.network.MirrorHealthStatus
 import com.example.ui.components.ArtworkWithFallback
 import com.example.ui.components.formatDurationMmSs
 import com.example.ui.components.springPressClickable
@@ -108,6 +109,7 @@ fun MasterAdminConsoleSheet(
     feedbackReports: List<FeedbackReportEntity>,
     cacheSizeBytes: Long,
     isOffline: Boolean,
+    mirrorStatuses: List<MirrorHealthStatus> = emptyList(),
     onPlayTrack: (SongTrack, List<SongTrack>) -> Unit,
     onPlayStatSong: (ListeningStatsEntity) -> Unit,
     onOpenUserPlaylistDetail: (String) -> Unit,
@@ -333,6 +335,7 @@ fun MasterAdminConsoleSheet(
                     downloadsCount = allDownloads.size,
                     cacheSizeBytes = cacheSizeBytes,
                     isOffline = isOffline,
+                    mirrorStatuses = mirrorStatuses,
                     onClearStreamingCache = onClearStreamingCache,
                     onFactoryResetAllData = {
                         onDismiss()
@@ -1207,6 +1210,7 @@ private fun AdminSystemHealthTab(
     downloadsCount: Int,
     cacheSizeBytes: Long,
     isOffline: Boolean,
+    mirrorStatuses: List<MirrorHealthStatus>,
     onClearStreamingCache: () -> Unit,
     onFactoryResetAllData: () -> Unit,
     onShowToast: (String) -> Unit
@@ -1286,10 +1290,23 @@ private fun AdminSystemHealthTab(
         }
 
         item {
+            val activeSummary = if (mirrorStatuses.isEmpty()) {
+                "Primary: saavn.sumit.co · Secondary: saavnx.vercel.app · Fallback: Audius Full-Track (iTunes 30s retired)"
+            } else {
+                mirrorStatuses.joinToString("  |  ") { m ->
+                    val status = when {
+                        m.inCooldown -> "COOLDOWN"
+                        m.isHealthy -> "OK"
+                        else -> "WARN"
+                    }
+                    val lat = if (m.lastLatencyMs > 0) "${m.lastLatencyMs}ms" else "—"
+                    "${m.name}: $status ($lat, ${m.successCount}/${m.failureCount})"
+                }
+            }
             HealthDiagnosticRow(
-                title = "Dual-Mirror API & Infinite Scroll Pagination",
-                detail = "40 items/page across Songs, Albums, Artists & Playlists · Deduplicated keys (distinctBy id)",
-                badge = if (isOffline) "OFFLINE" else "ONLINE"
+                title = "Full-Song Multi-Mirror Failover & API Health",
+                detail = activeSummary,
+                badge = if (isOffline) "OFFLINE" else "FULL SONGS ONLY"
             )
         }
 

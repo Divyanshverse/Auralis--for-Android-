@@ -206,6 +206,9 @@ interface PulseBeatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRecentSong(song: RecentSongEntity)
 
+    @Query("DELETE FROM recent_songs WHERE userId = :userId AND songId = :songId")
+    suspend fun deleteRecentSong(userId: String, songId: String)
+
     @Query("DELETE FROM recent_songs")
     suspend fun clearAllRecentSongs()
 

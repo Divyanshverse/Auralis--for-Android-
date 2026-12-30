@@ -2,10 +2,12 @@ package com.example.recommendation
 
 import com.example.data.ListeningStatsEntity
 import com.example.data.RecentSongEntity
+import com.example.data.TasteWeightsSnapshot
 import com.example.model.DiscoveryLanguage
 import com.example.model.DiscoveryMood
 import com.example.model.SongTrack
 import com.example.model.TimeOfDaySlot
+import com.example.network.SearchRanker
 import java.util.Calendar
 import kotlin.random.Random
 
@@ -43,6 +45,8 @@ data class DiscoverWeeklyPlan(
 object AuralisRecommendationEngine {
 
     private const val COOLDOWN_WINDOW_MS = 72L * 60L * 60L * 1000L // 72 hours
+    private const val LAST_PLAYED_EXCLUSION_COUNT = 30
+    private const val ARTIST_WINDOW_SIZE = 4 // Max 1 track per primary artist in any 4-song window
 
     fun currentTimeOfDaySlot(hourOfDay: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)): TimeOfDaySlot {
         return when (hourOfDay) {
@@ -102,7 +106,8 @@ object AuralisRecommendationEngine {
         liked: List<SongTrack>,
         recent: List<SongTrack>,
         activeSlot: TimeOfDaySlot = currentTimeOfDaySlot(),
-        limit: Int = 10
+        limit: Int = 10,
+        tasteWeights: TasteWeightsSnapshot = TasteWeightsSnapshot()
     ): List<String> {
         val scores = linkedMapOf<String, Double>()
         val displayNames = mutableMapOf<String, String>()
@@ -127,8 +132,16 @@ object AuralisRecommendationEngine {
             val recencyBoost = (1.0 - (idx * 0.03)).coerceAtLeast(0.25)
             addScore(track.artist, 45.0 * recencyBoost)
         }
+        // Apply flexible local taste weights (+3 played >60%/liked, +2 search click, -3 early skip <20s)
+        tasteWeights.artistWeights.forEach { (artistKey, weight) ->
+            if (artistKey.length >= 2 && artistKey != "unknown artist") {
+                displayNames.putIfAbsent(artistKey, artistKey.split(" ").joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } })
+                scores[artistKey] = (scores[artistKey] ?: 0.0) + (weight * 40.0)
+            }
+        }
 
         return scores.entries
+            .filter { it.value >= 0.0 }
             .sortedByDescending { it.value }
             .take(limit)
             .mapNotNull { displayNames[it.key] }
@@ -137,22 +150,129 @@ object AuralisRecommendationEngine {
     fun buildCooldownIds(
         recentEntities: List<RecentSongEntity>,
         earlySkippedIds: Set<String>,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        persistedSkipCooldowns: Map<String, Long> = emptyMap()
     ): Set<String> {
         val ids = LinkedHashSet<String>()
         recentEntities.forEachIndexed { index, entity ->
             val ageMs = nowMs - entity.playedAt
-            if (ageMs <= COOLDOWN_WINDOW_MS || index < 20) {
+            // Strictly exclude the last 30 played tracks + any played inside the 72h window
+            if (index < LAST_PLAYED_EXCLUSION_COUNT || ageMs <= COOLDOWN_WINDOW_MS) {
                 ids.add(entity.songId)
             }
+        }
+        persistedSkipCooldowns.forEach { (trackId, expiresAt) ->
+            if (expiresAt > nowMs) ids.add(trackId)
         }
         ids.addAll(earlySkippedIds)
         return ids
     }
 
     /**
-     * Filters duplicates and recently played cooldown tracks, applies deterministic daily rotation,
-     * and interleaves tracks so the same primary artist never plays consecutively when variety exists.
+     * Mixes ~70% taste-weighted suggestion candidates with ~30% fresh trending tracks.
+     * Language preferences act as soft scoring weights rather than hard locks.
+     * Deduplicates normalized titles, excludes last 30 played tracks, and enforces
+     * max 1 track per primary artist in any 4-song window.
+     */
+    fun blendTasteAndTrending(
+        tasteCandidates: List<SongTrack>,
+        trendingCandidates: List<SongTrack>,
+        cooldownIds: Set<String>,
+        earlySkippedIds: Set<String>,
+        tasteWeights: TasteWeightsSnapshot,
+        preferredLanguages: Set<String>,
+        seed: Int,
+        maxResults: Int = 20,
+        excludeIds: Set<String> = emptySet()
+    ): List<SongTrack> {
+        val rng = Random(seed)
+        val seenIds = HashSet<String>()
+        val seenNormTitles = HashSet<String>()
+        seenIds.addAll(excludeIds)
+
+        fun scoreSoftly(track: SongTrack): Double {
+            var score = rng.nextDouble(0.0, 2.5)
+            val artistKey = normalizeArtist(track.artist).lowercase()
+            val langKey = track.language.trim().lowercase()
+            score += (tasteWeights.artistWeights[artistKey] ?: 0) * 1.4
+            score += (tasteWeights.languageWeights[langKey] ?: 0) * 0.6
+            if (langKey.isNotBlank() && preferredLanguages.any { it.equals(langKey, ignoreCase = true) }) {
+                score += 2.0 // Soft boost only — never a hard lock
+            }
+            if (track.playCount > 0L) {
+                score += kotlin.math.log10((track.playCount + 1L).toDouble()) * 0.5
+            }
+            return score
+        }
+
+        val freshTaste = tasteCandidates
+            .filter { !it.isPreviewClip() && it.id !in excludeIds && it.id !in cooldownIds && it.id !in earlySkippedIds }
+            .map { track ->
+                val s = scoreSoftly(track)
+                track to (if (s.isFinite()) s else 0.0)
+            }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .distinctBy { SearchRanker.normalizeTitleForDedupe(it.title).ifBlank { it.id } }
+
+        val freshTrending = trendingCandidates
+            .filter { !it.isPreviewClip() && it.id !in excludeIds && it.id !in cooldownIds && it.id !in earlySkippedIds }
+            .shuffled(rng)
+            .distinctBy { SearchRanker.normalizeTitleForDedupe(it.title).ifBlank { it.id } }
+
+        val targetTasteCount = (maxResults * 0.70).toInt().coerceAtLeast(1)
+        val targetTrendingCount = (maxResults - targetTasteCount).coerceAtLeast(1)
+
+        val combined = mutableListOf<SongTrack>()
+        var ti = 0
+        var fi = 0
+        // Interleave roughly 7 taste : 3 trending ratio
+        while (combined.size < maxResults * 2 && (ti < freshTaste.size || fi < freshTrending.size)) {
+            repeat(2) {
+                if (ti < freshTaste.size && ti < targetTasteCount * 2) {
+                    val c = freshTaste[ti++]
+                    val norm = SearchRanker.normalizeTitleForDedupe(c.title).ifBlank { c.id }
+                    if (seenIds.add(c.id) && seenNormTitles.add(norm)) combined.add(c)
+                }
+            }
+            if (fi < freshTrending.size && fi < targetTrendingCount * 2) {
+                val c = freshTrending[fi++]
+                val norm = SearchRanker.normalizeTitleForDedupe(c.title).ifBlank { c.id }
+                if (seenIds.add(c.id) && seenNormTitles.add(norm)) combined.add(c)
+            }
+            if (ti >= targetTasteCount * 2 && fi >= targetTrendingCount * 2) break
+        }
+
+        // Backfill from remaining non-cooldown candidates if still short
+        if (combined.size < maxResults) {
+            for (c in (freshTaste + freshTrending)) {
+                val norm = SearchRanker.normalizeTitleForDedupe(c.title).ifBlank { c.id }
+                if (seenIds.add(c.id) && seenNormTitles.add(norm)) {
+                    combined.add(c)
+                    if (combined.size >= maxResults * 2) break
+                }
+            }
+        }
+
+        val spaced = enforceArtistWindow(combined, windowSize = ARTIST_WINDOW_SIZE)
+        if (spaced.size >= minOf(6, maxResults)) return spaced.take(maxResults)
+
+        // Soft fallback if strict cooldown left very few songs
+        val fallback = interleaveAndDedupe(
+            tracks = tasteCandidates + trendingCandidates,
+            cooldownIds = cooldownIds,
+            earlySkippedIds = earlySkippedIds,
+            seed = seed,
+            maxResults = maxResults,
+            excludeIds = excludeIds
+        )
+        return fallback
+    }
+
+    /**
+     * Filters duplicates (normalized title + artist) and recently played cooldown tracks,
+     * applies deterministic daily rotation, and enforces max 1 track per primary artist in any
+     * 4-song window (outside Artist pages).
      */
     fun interleaveAndDedupe(
         tracks: List<SongTrack>,
@@ -164,14 +284,16 @@ object AuralisRecommendationEngine {
     ): List<SongTrack> {
         if (tracks.isEmpty()) return emptyList()
 
-        // 1. Deduplicate by track ID and normalized title+artist
+        // 1. Deduplicate by track ID and normalized title
         val seenIds = HashSet<String>()
-        val seenSignatures = HashSet<String>()
+        val seenTitles = HashSet<String>()
         val unique = mutableListOf<SongTrack>()
         for (track in tracks) {
+            if (track.isPreviewClip()) continue
             if (track.id in excludeIds) continue
-            val sig = "${track.title.trim().lowercase()}|${normalizeArtist(track.artist).lowercase()}"
-            if (seenIds.add(track.id) && seenSignatures.add(sig)) {
+            val normTitle = SearchRanker.normalizeTitleForDedupe(track.title)
+            val sig = if (normTitle.length >= 2) normTitle else "${track.title.trim().lowercase()}|${normalizeArtist(track.artist).lowercase()}"
+            if (seenIds.add(track.id) && seenTitles.add(sig)) {
                 unique.add(track)
             }
         }
@@ -182,14 +304,14 @@ object AuralisRecommendationEngine {
         val cooldownPool = unique.filter { it.id in cooldownIds && it.id !in earlySkippedIds }.shuffled(rng)
         val skippedFallback = unique.filter { it.id in earlySkippedIds }.shuffled(rng)
 
-        val interleavedFresh = roundRobinByArtist(freshPool)
+        val interleavedFresh = enforceArtistWindow(freshPool, windowSize = ARTIST_WINDOW_SIZE)
         val result = mutableListOf<SongTrack>()
         result.addAll(interleavedFresh)
 
-        // Soft backfill if strict cooldown filtering left fewer than 8 songs (e.g. niche search)
+        // Soft backfill if strict cooldown filtering left fewer than 8 songs
         if (result.size < minOf(10, maxResults) && cooldownPool.isNotEmpty()) {
             val need = maxResults - result.size
-            result.addAll(roundRobinByArtist(cooldownPool).take(need))
+            result.addAll(enforceArtistWindow(cooldownPool, windowSize = ARTIST_WINDOW_SIZE).take(need))
         }
         if (result.size < minOf(5, maxResults) && skippedFallback.isNotEmpty()) {
             val need = minOf(8, maxResults) - result.size
@@ -199,33 +321,38 @@ object AuralisRecommendationEngine {
         return result.take(maxResults)
     }
 
-    private fun roundRobinByArtist(tracks: List<SongTrack>): List<SongTrack> {
+    /**
+     * Caps each primary artist at max 1 track in any sliding [windowSize]-song window (4 songs)
+     * whenever enough distinct artists are available.
+     */
+    private fun enforceArtistWindow(tracks: List<SongTrack>, windowSize: Int = ARTIST_WINDOW_SIZE): List<SongTrack> {
         if (tracks.size <= 2) return tracks
-        val buckets = LinkedHashMap<String, ArrayDeque<SongTrack>>()
-        for (t in tracks) {
-            val key = normalizeArtist(t.artist).lowercase().ifBlank { t.id }
-            buckets.getOrPut(key) { ArrayDeque() }.addLast(t)
-        }
+        val remaining = tracks.toMutableList()
         val out = mutableListOf<SongTrack>()
-        var lastArtistKey = ""
-        while (buckets.isNotEmpty()) {
-            val entries = buckets.entries.toList()
-            var pickedKey: String? = null
-            // Prefer an artist different from the previously emitted one
-            for ((k, _) in entries) {
-                if (k != lastArtistKey) {
-                    pickedKey = k
-                    break
+        val recentArtistKeys = ArrayDeque<String>()
+
+        while (remaining.isNotEmpty()) {
+            // Find first candidate whose primary artist is NOT inside the last (windowSize - 1) emitted tracks
+            var pickedIdx = remaining.indexOfFirst { cand ->
+                val key = normalizeArtist(cand.artist).lowercase().ifBlank { cand.id }
+                key !in recentArtistKeys
+            }
+            if (pickedIdx == -1) {
+                // Relax gently: avoid immediate consecutive repeat first
+                val lastKey = recentArtistKeys.lastOrNull()
+                pickedIdx = remaining.indexOfFirst { cand ->
+                    val key = normalizeArtist(cand.artist).lowercase().ifBlank { cand.id }
+                    key != lastKey
                 }
             }
-            if (pickedKey == null) {
-                pickedKey = entries.first().key
-            }
-            val queue = buckets[pickedKey] ?: break
-            out.add(queue.removeFirst())
-            lastArtistKey = pickedKey
-            if (queue.isEmpty()) {
-                buckets.remove(pickedKey)
+            if (pickedIdx == -1) pickedIdx = 0
+
+            val chosen = remaining.removeAt(pickedIdx)
+            val chosenKey = normalizeArtist(chosen.artist).lowercase().ifBlank { chosen.id }
+            out.add(chosen)
+            recentArtistKeys.addLast(chosenKey)
+            while (recentArtistKeys.size >= windowSize) {
+                recentArtistKeys.removeFirst()
             }
         }
         return out

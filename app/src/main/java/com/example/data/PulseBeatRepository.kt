@@ -14,6 +14,7 @@ import com.example.model.AudioQualityOption
 import com.example.model.DownloadLink
 import com.example.model.SongTrack
 import com.example.model.SoundPreset
+import com.example.network.MusicApiClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -64,6 +65,20 @@ data class PulseBeatBackupPayload(
     val listeningStats: List<ListeningStatsEntity> = emptyList()
 )
 
+@Serializable
+data class TasteWeightsSnapshot(
+    val artistWeights: Map<String, Int> = emptyMap(),
+    val languageWeights: Map<String, Int> = emptyMap(),
+    val skipCooldownUntilMs: Map<String, Long> = emptyMap()
+)
+
+@Serializable
+data class CachedHomeMixSnapshot(
+    val trendingSongs: List<SongTrack> = emptyList(),
+    val trendingPlaylists: List<com.example.model.PlaylistSummary> = emptyList(),
+    val savedAtMs: Long = 0L
+)
+
 class PulseBeatRepository(private val context: Context) {
     companion object {
         const val MASTER_ADMIN_ID = "ADMIN-BLAZE"
@@ -98,6 +113,8 @@ class PulseBeatRepository(private val context: Context) {
     private fun tasteLanguagesKey(userId: String) = stringSetPreferencesKey("taste_langs_$userId")
     private fun tasteMoodsKey(userId: String) = stringSetPreferencesKey("taste_moods_$userId")
     private fun rotationSaltKey(userId: String) = intPreferencesKey("rotation_salt_$userId")
+    private fun tasteWeightsJsonKey(userId: String) = stringPreferencesKey("taste_weights_v1_$userId")
+    private fun cachedHomeJsonKey(userId: String) = stringPreferencesKey("cached_home_v1_$userId")
 
     suspend fun ensureGuestAccountInitialized() {
         // Perform one-time fresh state reset for v3 so no legacy/dummy data or pre-created admin profile remains
@@ -245,6 +262,111 @@ class PulseBeatRepository(private val context: Context) {
 
     suspend fun getRecentCooldownSongs(userId: String, limit: Int = 60): List<RecentSongEntity> {
         return dao.getRecentCooldownSongs(userId, limit)
+    }
+
+    // Flexible Local Taste Weights (+3 played >60% or liked, +2 searched & clicked, -3 skipped <20s w/ cooldown)
+    fun observeTasteWeights(userId: String): Flow<TasteWeightsSnapshot> {
+        return context.dataStore.data.map { prefs ->
+            val raw = prefs[tasteWeightsJsonKey(userId)]
+            if (raw.isNullOrBlank()) TasteWeightsSnapshot()
+            else try {
+                json.decodeFromString<TasteWeightsSnapshot>(raw)
+            } catch (_: Exception) {
+                TasteWeightsSnapshot()
+            }
+        }
+    }
+
+    suspend fun getTasteWeightsNow(userId: String): TasteWeightsSnapshot {
+        val raw = context.dataStore.data.first()[tasteWeightsJsonKey(userId)]
+        if (raw.isNullOrBlank()) return TasteWeightsSnapshot()
+        return try {
+            json.decodeFromString<TasteWeightsSnapshot>(raw)
+        } catch (_: Exception) {
+            TasteWeightsSnapshot()
+        }
+    }
+
+    suspend fun recordTasteSignal(
+        userId: String,
+        artistName: String,
+        language: String,
+        trackId: String = "",
+        delta: Int,
+        addSkipCooldown: Boolean = false
+    ) {
+        val primaryArtist = artistName.split(",", "&", "feat.", "ft.", ignoreCase = true)
+            .firstOrNull()?.trim()?.lowercase().orEmpty()
+        val langKey = language.trim().lowercase()
+        val now = System.currentTimeMillis()
+        val skipCooldownMs = 24L * 60L * 60L * 1000L // 24h cooldown on skipped <20s track
+
+        context.dataStore.edit { prefs ->
+            val raw = prefs[tasteWeightsJsonKey(userId)]
+            val current = if (raw.isNullOrBlank()) {
+                TasteWeightsSnapshot()
+            } else {
+                try {
+                    json.decodeFromString<TasteWeightsSnapshot>(raw)
+                } catch (_: Exception) {
+                    TasteWeightsSnapshot()
+                }
+            }
+
+            val updatedArtists = current.artistWeights.toMutableMap()
+            if (primaryArtist.length >= 2 && primaryArtist != "unknown artist" && primaryArtist != "various artists") {
+                val nextScore = ((updatedArtists[primaryArtist] ?: 0) + delta).coerceIn(-25, 100)
+                updatedArtists[primaryArtist] = nextScore
+            }
+            // Keep bounded to top 120 artists by absolute weight
+            val boundedArtists = if (updatedArtists.size > 120) {
+                updatedArtists.entries
+                    .sortedByDescending { kotlin.math.abs(it.value) }
+                    .take(120)
+                    .associate { it.key to it.value }
+            } else updatedArtists
+
+            val updatedLangs = current.languageWeights.toMutableMap()
+            if (langKey.length >= 2) {
+                val nextLangScore = ((updatedLangs[langKey] ?: 0) + delta).coerceIn(-20, 100)
+                updatedLangs[langKey] = nextLangScore
+            }
+
+            val updatedSkips = current.skipCooldownUntilMs
+                .filterValues { it > now }
+                .toMutableMap()
+            if (addSkipCooldown && trackId.isNotBlank()) {
+                updatedSkips[trackId] = now + skipCooldownMs
+            }
+            val boundedSkips = if (updatedSkips.size > 150) {
+                updatedSkips.entries
+                    .sortedByDescending { it.value }
+                    .take(150)
+                    .associate { it.key to it.value }
+            } else updatedSkips
+
+            val next = TasteWeightsSnapshot(
+                artistWeights = boundedArtists,
+                languageWeights = updatedLangs,
+                skipCooldownUntilMs = boundedSkips
+            )
+            prefs[tasteWeightsJsonKey(userId)] = json.encodeToString(next)
+        }
+    }
+
+    suspend fun getCachedHomeSnapshot(userId: String): CachedHomeMixSnapshot? {
+        val raw = context.dataStore.data.first()[cachedHomeJsonKey(userId)] ?: return null
+        return try {
+            json.decodeFromString<CachedHomeMixSnapshot>(raw)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun saveCachedHomeSnapshot(userId: String, snapshot: CachedHomeMixSnapshot) {
+        context.dataStore.edit { prefs ->
+            prefs[cachedHomeJsonKey(userId)] = json.encodeToString(snapshot)
+        }
     }
 
     // Accounts (Supports unlimited multi-user accounts on the device, 10–50+ profiles)
@@ -419,6 +541,120 @@ class PulseBeatRepository(private val context: Context) {
 
     suspend fun recordRecentSong(userId: String, song: SongTrack) {
         dao.upsertRecentSong(song.toRecentEntity(userId))
+    }
+
+    /**
+     * Scans Liked Songs, Recently Played, and Custom Playlists for legacy 30-second preview clips
+     * (e.g. `itunes-*` or non-local clips <= 35s), matches full-length versions across healthy
+     * mirrors, and replaces them in-place while preserving timestamps and playlist track order.
+     *
+     * Returns the number of saved records upgraded.
+     */
+    suspend fun upgradeSavedPreviewTracksForUser(
+        userId: String,
+        apiClient: MusicApiClient
+    ): Int = withContext(Dispatchers.IO) {
+        val resolutionCache = mutableMapOf<String, SongTrack?>()
+        var upgradedCount = 0
+
+        suspend fun resolveOnce(track: SongTrack): SongTrack? {
+            if (!track.isPreviewClip()) return null
+            if (resolutionCache.containsKey(track.id)) return resolutionCache[track.id]
+            val found = apiClient.resolveFullLengthReplacement(track)
+            resolutionCache[track.id] = found
+            return found
+        }
+
+        // 1. Upgrade Liked Songs (preserve original likedAt)
+        val likedNow = dao.getLikedSongsNow(userId)
+        for (entity in likedNow) {
+            val asTrack = entity.toSongTrack()
+            if (!asTrack.isPreviewClip()) continue
+            val replacement = resolveOnce(asTrack) ?: continue
+            dao.deleteLikedSong(userId, entity.songId)
+            dao.insertLikedSong(replacement.toLikedEntity(userId).copy(likedAt = entity.likedAt))
+            upgradedCount++
+        }
+
+        // 2. Upgrade Recently Played (preserve original playedAt)
+        val recentNow = dao.getRecentCooldownSongs(userId, 60)
+        for (entity in recentNow) {
+            val asTrack = entity.toSongTrack()
+            if (!asTrack.isPreviewClip()) continue
+            val replacement = resolveOnce(asTrack) ?: continue
+            dao.deleteRecentSong(userId, entity.songId)
+            dao.upsertRecentSong(replacement.toRecentEntity(userId).copy(playedAt = entity.playedAt))
+            upgradedCount++
+        }
+
+        // 3. Upgrade Custom Playlists (preserve exact playlist order & metadata)
+        val playlistsNow = dao.getPlaylistsNow(userId)
+        for (pl in playlistsNow) {
+            val songs = try {
+                json.decodeFromString<List<SongTrack>>(pl.songsJson)
+            } catch (_: Exception) {
+                continue
+            }
+            var changed = false
+            val updatedSongs = songs.map { track ->
+                val replacement = resolveOnce(track)
+                if (replacement != null) {
+                    changed = true
+                    upgradedCount++
+                    replacement
+                } else {
+                    track
+                }
+            }
+            if (changed) {
+                dao.updatePlaylist(
+                    pl.copy(
+                        songsJson = json.encodeToString(updatedSongs),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+
+        upgradedCount
+    }
+
+    /**
+     * Replaces a single preview track across the active user's Liked Songs, Recent Songs, and Playlists
+     * when upgraded live during playback.
+     */
+    suspend fun replaceTrackEverywhereForUser(
+        userId: String,
+        oldSongId: String,
+        replacement: SongTrack
+    ) = withContext(Dispatchers.IO) {
+        val liked = dao.getLikedSongsNow(userId).firstOrNull { it.songId == oldSongId }
+        if (liked != null) {
+            dao.deleteLikedSong(userId, oldSongId)
+            dao.insertLikedSong(replacement.toLikedEntity(userId).copy(likedAt = liked.likedAt))
+        }
+        val recent = dao.getRecentCooldownSongs(userId, 60).firstOrNull { it.songId == oldSongId }
+        if (recent != null) {
+            dao.deleteRecentSong(userId, oldSongId)
+            dao.upsertRecentSong(replacement.toRecentEntity(userId).copy(playedAt = recent.playedAt))
+        }
+        val playlists = dao.getPlaylistsNow(userId)
+        for (pl in playlists) {
+            val songs = try {
+                json.decodeFromString<List<SongTrack>>(pl.songsJson)
+            } catch (_: Exception) {
+                continue
+            }
+            if (songs.any { it.id == oldSongId }) {
+                val updated = songs.map { if (it.id == oldSongId) replacement else it }
+                dao.updatePlaylist(
+                    pl.copy(
+                        songsJson = json.encodeToString(updated),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
     }
 
     // Search History
