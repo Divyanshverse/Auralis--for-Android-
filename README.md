@@ -10,6 +10,10 @@
 [![Media3](https://img.shields.io/badge/Media3-ExoPlayer%201.5.1-FF6F00?style=for-the-badge)](https://developer.android.com/media/media3)
 [![Build APK](https://github.com/Divyanshverse/Auralis--for-Android-/actions/workflows/build-apk.yml/badge.svg)](https://github.com/Divyanshverse/Auralis--for-Android-/actions/workflows/build-apk.yml)
 
+<br/>
+
+[![Download Latest APK](https://img.shields.io/badge/Download%20Latest%20APK-Auralis.apk-1DB954?style=for-the-badge&logo=android&logoColor=black)](https://github.com/Divyanshverse/Auralis--for-Android-/releases/latest/download/Auralis.apk)
+
 *Full-length streaming • Offline downloads • Floating synced lyrics • Zero ads • On-device privacy*
 
 </div>
@@ -176,12 +180,11 @@ app/src/main/java/com/example/
 
 ## 📲 Download & Install (APK)
 
-### Option 1: Download Pre-Built APK from GitHub Actions *(No PC Setup)*
-1. Go to the [**Actions**](https://github.com/Divyanshverse/Auralis--for-Android-/actions/workflows/build-apk.yml) tab.
-2. Open the latest green **Build Auralis APK** run.
-3. Scroll to **Artifacts** and download **`Auralis-debug-apk`**.
-4. Unzip once to extract `app-debug.apk`.
-5. Transfer to your Android phone (Quick Share, Google Drive, LocalSend, or USB), tap it, and select **Install** *(allow "Install unknown apps" if prompted)*.
+### Option 1: Direct 1-Click APK Download *(Recommended — No Login, No Unzip)*
+1. Tap the permanent link on your Android phone:
+   **[`Auralis.apk` (Always Latest)](https://github.com/Divyanshverse/Auralis--for-Android-/releases/latest/download/Auralis.apk)**
+2. Open the downloaded **`Auralis.apk`** and tap **Install** *(or **Update** — your likes, playlists, and downloads stay intact!)*.
+3. If prompted, allow *"Install unknown apps"* for your browser.
 
 ### Option 2: Build Locally
 ```bash
@@ -211,7 +214,7 @@ Every push to `main` / `master` (or manual dispatch) runs `.github/workflows/bui
 | 🤖 Android SDK | Native `ANDROID_HOME` setup & automatic license acceptance |
 | 🐘 Gradle Cache | `gradle/actions/setup-gradle@v6` |
 | 🔐 Signing | Decodes `debug.keystore.base64` (with `keytool` fallback) |
-| 📦 Build & Upload | `:app:assembleDebug` → uploaded as `Auralis-debug-apk` (30-day retention) |
+| 📦 Build & Release | `:app:assembleDebug` → published directly as **`Auralis.apk`** on the rolling `latest` Release (plus backup artifact) |
 
 ---
 

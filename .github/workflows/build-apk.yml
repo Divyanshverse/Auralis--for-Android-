@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-debug-apk:
     runs-on: ubuntu-latest
@@ -60,7 +63,29 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Upload Auralis APK
+      - name: Publish 1-Click Latest Release APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest"
+          cp app/build/outputs/apk/debug/app-debug.apk Auralis.apk
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          UPDATED_AT=$(date -u +"%Y-%m-%d %H:%M UTC")
+          NOTES="Latest automated Android build of **Auralis**.
+
+          - **Updated:** ${UPDATED_AT}
+          - **Commit:** \`${SHORT_SHA}\` — ${COMMIT_MSG}
+          - **1-Click Download:** https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/Auralis.apk"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Auralis.apk --clobber
+            gh release edit "$TAG" --title "Auralis Latest APK" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" Auralis.apk --title "Auralis Latest APK" --notes "$NOTES" --latest
+          fi
+
+      - name: Upload Auralis APK Artifact (Backup)
         uses: actions/upload-artifact@v4
         with:
           name: Auralis-debug-apk
