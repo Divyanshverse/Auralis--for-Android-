@@ -77,8 +77,10 @@ import com.example.ui.theme.PbInteractiveSurface
 import com.example.ui.theme.PbTextDim
 import com.example.ui.theme.PbTextMuted
 import com.example.ui.theme.PbTextOnEmerald
+import com.example.ui.components.CollectionDownloadControl
 import com.example.ui.theme.PbTextPrimary
 import com.example.ui.theme.PbTextSecondary
+import com.example.viewmodel.BatchDownloadState
 import com.example.viewmodel.LibrarySubTab
 
 @Composable
@@ -92,6 +94,7 @@ fun LibraryScreen(
     likedSongIds: Set<String>,
     downloadedSongIds: Set<String>,
     downloadingSongIds: Set<String>,
+    batchDownloadState: BatchDownloadState = BatchDownloadState(),
     onSelectSubTab: (LibrarySubTab) -> Unit,
     onCreatePlaylist: (String) -> Unit,
     onOpenCustomPlaylist: (CustomPlaylistModel) -> Unit,
@@ -99,6 +102,8 @@ fun LibraryScreen(
     onShuffleTracks: (List<SongTrack>) -> Unit,
     onToggleLike: (SongTrack) -> Unit,
     onOpenTrackMenu: (SongTrack) -> Unit,
+    onDownloadAllLiked: () -> Unit = {},
+    onCancelBatchDownload: () -> Unit = {},
     onRemoveDownload: (String) -> Unit,
     downloadedToTrackMapper: (DownloadedSongEntity) -> SongTrack
 ) {
@@ -211,6 +216,16 @@ fun LibraryScreen(
                                     PlayAndShuffleRow(
                                         onPlay = { onPlayTrack(likedSongs.first(), likedSongs) },
                                         onShuffle = { onShuffleTracks(likedSongs) }
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    CollectionDownloadControl(
+                                        collectionId = "liked_songs",
+                                        collectionTitle = "Liked Songs",
+                                        songs = likedSongs,
+                                        downloadedSongIds = downloadedSongIds,
+                                        batchDownloadState = batchDownloadState,
+                                        onDownloadAll = onDownloadAllLiked,
+                                        onCancelDownload = onCancelBatchDownload
                                     )
                                 }
                             }
@@ -531,6 +546,8 @@ fun CustomPlaylistDetailScreen(
     isPlaying: Boolean,
     likedSongIds: Set<String>,
     downloadedSongIds: Set<String>,
+    downloadingSongIds: Set<String> = emptySet(),
+    batchDownloadState: BatchDownloadState = BatchDownloadState(),
     onRenamePlaylist: (String) -> Unit,
     onDeletePlaylist: () -> Unit,
     onPlayTrack: (SongTrack, List<SongTrack>) -> Unit,
@@ -538,7 +555,9 @@ fun CustomPlaylistDetailScreen(
     onToggleLike: (SongTrack) -> Unit,
     onOpenTrackMenu: (SongTrack) -> Unit,
     onMoveTrack: (Int, Int) -> Unit,
-    onRemoveTrackAt: (Int) -> Unit
+    onRemoveTrackAt: (Int) -> Unit,
+    onDownloadAll: () -> Unit = {},
+    onCancelBatchDownload: () -> Unit = {}
 ) {
     var isRenaming by remember { mutableStateOf(false) }
     var renameText by remember(playlist.name) { mutableStateOf(playlist.name) }
@@ -699,6 +718,16 @@ fun CustomPlaylistDetailScreen(
                         onPlay = { onPlayTrack(displayedSongs.firstOrNull()?.second ?: playlist.songs.first(), displayedSongs.map { it.second }) },
                         onShuffle = { onShuffleTracks(playlist.songs) }
                     )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    CollectionDownloadControl(
+                        collectionId = "custom_${playlist.playlistId}",
+                        collectionTitle = playlist.name,
+                        songs = playlist.songs,
+                        downloadedSongIds = downloadedSongIds,
+                        batchDownloadState = batchDownloadState,
+                        onDownloadAll = onDownloadAll,
+                        onCancelDownload = onCancelBatchDownload
+                    )
                 }
             }
         }
@@ -771,6 +800,7 @@ fun CustomPlaylistDetailScreen(
                 isPlaying = isPlaying,
                 isLiked = likedSongIds.contains(song.id),
                 isDownloaded = downloadedSongIds.contains(song.id),
+                isDownloading = downloadingSongIds.contains(song.id),
                 indexNumber = displayIdx + 1,
                 showReorderControls = canReorder,
                 canMoveUp = canReorder && originalIndex > 0,
@@ -801,10 +831,15 @@ fun RemoteCollectionDetailScreen(
     isPlaying: Boolean,
     likedSongIds: Set<String>,
     downloadedSongIds: Set<String>,
+    downloadingSongIds: Set<String> = emptySet(),
+    collectionId: String = "",
+    batchDownloadState: BatchDownloadState = BatchDownloadState(),
     onPlayTrack: (SongTrack, List<SongTrack>) -> Unit,
     onShuffleTracks: (List<SongTrack>) -> Unit,
     onToggleLike: (SongTrack) -> Unit,
     onOpenTrackMenu: (SongTrack) -> Unit,
+    onDownloadAll: (() -> Unit)? = null,
+    onCancelBatchDownload: () -> Unit = {},
     onLoadMoreSongs: (() -> Unit)? = null,
     onLoadMoreAlbums: (() -> Unit)? = null,
     onOpenAlbum: ((AlbumSummary) -> Unit)? = null
@@ -869,6 +904,18 @@ fun RemoteCollectionDetailScreen(
                         onPlay = { onPlayTrack(songs.first(), songs) },
                         onShuffle = { onShuffleTracks(songs) }
                     )
+                    if (!isArtistScreen && onDownloadAll != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        CollectionDownloadControl(
+                            collectionId = collectionId.ifBlank { "remote_$title" },
+                            collectionTitle = title,
+                            songs = songs,
+                            downloadedSongIds = downloadedSongIds,
+                            batchDownloadState = batchDownloadState,
+                            onDownloadAll = onDownloadAll,
+                            onCancelDownload = onCancelBatchDownload
+                        )
+                    }
                 }
             }
         }
@@ -974,6 +1021,7 @@ fun RemoteCollectionDetailScreen(
                     isPlaying = isPlaying,
                     isLiked = likedSongIds.contains(song.id),
                     isDownloaded = downloadedSongIds.contains(song.id),
+                    isDownloading = downloadingSongIds.contains(song.id),
                     indexNumber = idx + 1,
                     onTrackClick = { onPlayTrack(song, songs) },
                     onLikeClick = { onToggleLike(song) },

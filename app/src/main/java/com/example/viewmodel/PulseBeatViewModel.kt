@@ -41,11 +41,13 @@ import com.example.player.AudioCacheSingleton
 import com.example.player.PlayerPlaybackState
 import com.example.player.PulseBeatPlayerManager
 import com.example.recommendation.AuralisRecommendationEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,10 +61,29 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+
+data class BatchDownloadState(
+    val isActive: Boolean = false,
+    val collectionId: String = "",
+    val collectionTitle: String = "",
+    val total: Int = 0,
+    val completed: Int = 0,
+    val failed: Int = 0,
+    val skipped: Int = 0,
+    val currentTrackTitle: String = ""
+) {
+    val finishedCount: Int get() = completed + failed
+    val progress: Float
+        get() = if (total <= 0) 0f else (finishedCount.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+}
 
 enum class BottomNavTab {
     HOME, SEARCH, LIBRARY, WRAPPED, LOCAL
@@ -223,9 +244,13 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
     val allFeedbackReports: StateFlow<List<FeedbackReportEntity>> = repository.observeAllFeedbackReports()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Downloading IDs in progress
+    // Downloading IDs in progress + batch collection download state
     private val _downloadingSongIds = MutableStateFlow<Set<String>>(emptySet())
     val downloadingSongIds: StateFlow<Set<String>> = _downloadingSongIds.asStateFlow()
+
+    private val _batchDownloadState = MutableStateFlow(BatchDownloadState())
+    val batchDownloadState: StateFlow<BatchDownloadState> = _batchDownloadState.asStateFlow()
+    private var batchDownloadJob: Job? = null
 
     // Home Discovery, Blends, Time-of-Day, Discover Weekly, Playlists & Artist Radios
     private val _discoveryCarousels = MutableStateFlow<List<DiscoveryCarousel>>(emptyList())
@@ -1607,6 +1632,42 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         PulseBeatPlayerManager.moveQueueItem(fromIndex, toIndex)
     }
 
+    fun shuffleUpcomingQueue() {
+        val st = playerState.value
+        val upcomingCount = st.queue.size - (st.currentIndex + 1)
+        if (upcomingCount < 2) {
+            showToast("Need at least 2 upcoming songs to shuffle")
+            return
+        }
+        PulseBeatPlayerManager.shuffleUpcomingQueue()
+        showToast("Shuffled $upcomingCount upcoming songs")
+    }
+
+    fun clearUpcomingQueue() {
+        val st = playerState.value
+        val upcomingCount = st.queue.size - (st.currentIndex + 1)
+        if (upcomingCount <= 0) return
+        PulseBeatPlayerManager.clearUpcomingQueue()
+        showToast("Cleared $upcomingCount upcoming songs")
+    }
+
+    fun saveQueueAsPlaylist(name: String) {
+        val st = playerState.value
+        val tracksToSave = if (st.currentIndex >= 0 && st.currentIndex < st.queue.size) {
+            st.queue.drop(st.currentIndex).distinctBy { it.id }
+        } else {
+            st.queue.distinctBy { it.id }
+        }
+        if (tracksToSave.isEmpty()) {
+            showToast("Queue is empty")
+            return
+        }
+        viewModelScope.launch {
+            val created = repository.createPlaylistWithSongs(activeUserId.value, name, tracksToSave)
+            showToast("Saved '${created.name}' (${created.songs.size} songs)")
+        }
+    }
+
     // Likes (+3 local taste weight when liked)
     fun toggleLike(track: SongTrack) {
         viewModelScope.launch {
@@ -1633,6 +1694,57 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         return downloadedEntities.value.any { it.songId == songId }
     }
 
+    private suspend fun downloadTrackToFileAtomic(track: SongTrack, qualityKbps: Int): File? {
+        val dir = File(appContext.filesDir, "offline_audio")
+        if (!dir.exists()) dir.mkdirs()
+        val tempFile = File(dir, "${track.id}.mp4.part")
+        val targetFile = File(dir, "${track.id}.mp4")
+        val url = track.resolveUrlForQuality(qualityKbps)
+        if (url.isBlank()) return null
+
+        val call = apiClient.okHttpClient.newCall(Request.Builder().url(url).build())
+        return withContext(Dispatchers.IO) {
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext null
+                    val body = resp.body ?: return@withContext null
+                    FileOutputStream(tempFile).use { out ->
+                        val buffer = ByteArray(8 * 1024)
+                        val input = body.byteStream()
+                        while (true) {
+                            if (!isActive) {
+                                call.cancel()
+                                throw CancellationException("Batch download cancelled")
+                            }
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            out.write(buffer, 0, read)
+                        }
+                        out.flush()
+                    }
+                }
+                if (tempFile.exists() && tempFile.length() > 1024L) {
+                    if (targetFile.exists()) targetFile.delete()
+                    if (tempFile.renameTo(targetFile)) targetFile else {
+                        tempFile.copyTo(targetFile, overwrite = true)
+                        tempFile.delete()
+                        targetFile
+                    }
+                } else {
+                    tempFile.delete()
+                    null
+                }
+            } catch (ce: CancellationException) {
+                call.cancel()
+                tempFile.delete()
+                throw ce
+            } catch (_: Exception) {
+                tempFile.delete()
+                null
+            }
+        }
+    }
+
     fun downloadTrackForOffline(track: SongTrack) {
         if (track.isLocal) {
             showToast("Already stored on your device")
@@ -1649,25 +1761,10 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _downloadingSongIds.value = _downloadingSongIds.value + track.id
             showToast("Downloading ${track.title}…")
-            val resultFile = withContext(Dispatchers.IO) {
-                try {
-                    val url = track.resolveUrlForQuality(userPreferences.value.audioQuality.kbps)
-                    if (url.isBlank()) return@withContext null
-                    val dir = File(appContext.filesDir, "offline_audio")
-                    if (!dir.exists()) dir.mkdirs()
-                    val targetFile = File(dir, "${track.id}.mp4")
-                    val req = Request.Builder().url(url).build()
-                    apiClient.okHttpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) return@withContext null
-                        val body = resp.body ?: return@withContext null
-                        FileOutputStream(targetFile).use { out ->
-                            body.byteStream().copyTo(out)
-                        }
-                    }
-                    if (targetFile.exists() && targetFile.length() > 1024L) targetFile else null
-                } catch (_: Exception) {
-                    null
-                }
+            val resultFile = try {
+                downloadTrackToFileAtomic(track, userPreferences.value.audioQuality.kbps)
+            } catch (_: CancellationException) {
+                null
             }
             _downloadingSongIds.value = _downloadingSongIds.value - track.id
             if (resultFile != null) {
@@ -1677,6 +1774,122 @@ class PulseBeatViewModel(application: Application) : AndroidViewModel(applicatio
                 showToast("Could not download track right now")
             }
         }
+    }
+
+    /**
+     * One-click background batch downloader for Liked Songs, Custom Playlists, Remote/Vibe
+     * Playlists, and Albums. Runs up to 2 tracks concurrently with live progress and safe cancel.
+     */
+    fun downloadCollectionForOffline(
+        collectionId: String,
+        collectionTitle: String,
+        tracks: List<SongTrack>
+    ) {
+        val distinctTracks = tracks.distinctBy { it.id }
+        val nonLocal = distinctTracks.filter { !it.isLocal }
+        if (nonLocal.isEmpty()) {
+            showToast("All songs are already stored on your device")
+            return
+        }
+        val alreadyDownloadedIds = downloadedEntities.value.map { it.songId }.toSet()
+        val eligible = nonLocal.filter { it.id !in alreadyDownloadedIds }
+        val skippedCount = nonLocal.size - eligible.size
+
+        if (eligible.isEmpty()) {
+            showToast("All ${nonLocal.size} songs already downloaded")
+            return
+        }
+
+        batchDownloadJob?.cancel()
+        val uid = activeUserId.value
+        val qualityKbps = userPreferences.value.audioQuality.kbps
+        val mutex = Mutex()
+        val semaphore = Semaphore(permits = 2)
+
+        _batchDownloadState.value = BatchDownloadState(
+            isActive = true,
+            collectionId = collectionId,
+            collectionTitle = collectionTitle,
+            total = eligible.size,
+            completed = 0,
+            failed = 0,
+            skipped = skippedCount,
+            currentTrackTitle = eligible.first().title
+        )
+        showToast("Downloading ${eligible.size} songs from $collectionTitle…")
+
+        batchDownloadJob = viewModelScope.launch {
+            var completed = 0
+            var failed = 0
+            val activeBatchIds = mutableSetOf<String>()
+            try {
+                coroutineScope {
+                    eligible.map { track ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                if (!isActive) throw CancellationException()
+                                mutex.withLock {
+                                    activeBatchIds.add(track.id)
+                                    _downloadingSongIds.value = _downloadingSongIds.value + track.id
+                                    _batchDownloadState.value = _batchDownloadState.value.copy(
+                                        currentTrackTitle = track.title
+                                    )
+                                }
+                                val savedFile = try {
+                                    downloadTrackToFileAtomic(track, qualityKbps)
+                                } catch (ce: CancellationException) {
+                                    mutex.withLock {
+                                        activeBatchIds.remove(track.id)
+                                        _downloadingSongIds.value = _downloadingSongIds.value - track.id
+                                    }
+                                    throw ce
+                                }
+                                if (savedFile != null) {
+                                    repository.saveDownloadedSongRecord(uid, track, savedFile)
+                                    mutex.withLock {
+                                        completed++
+                                        activeBatchIds.remove(track.id)
+                                        _downloadingSongIds.value = _downloadingSongIds.value - track.id
+                                        _batchDownloadState.value = _batchDownloadState.value.copy(
+                                            completed = completed
+                                        )
+                                    }
+                                } else {
+                                    mutex.withLock {
+                                        failed++
+                                        activeBatchIds.remove(track.id)
+                                        _downloadingSongIds.value = _downloadingSongIds.value - track.id
+                                        _batchDownloadState.value = _batchDownloadState.value.copy(
+                                            failed = failed
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                _batchDownloadState.value = BatchDownloadState()
+                val summary = if (failed > 0) {
+                    "Downloaded $completed from $collectionTitle · $failed failed"
+                } else {
+                    "Downloaded $completed songs from $collectionTitle"
+                }
+                showToast(summary)
+            } catch (_: CancellationException) {
+                mutex.withLock {
+                    _downloadingSongIds.value = _downloadingSongIds.value - activeBatchIds
+                    activeBatchIds.clear()
+                }
+                _batchDownloadState.value = BatchDownloadState()
+                showToast("Cancelled download · kept $completed saved song${if (completed == 1) "" else "s"}")
+            }
+        }
+    }
+
+    fun cancelBatchDownload() {
+        if (!_batchDownloadState.value.isActive) return
+        batchDownloadJob?.cancel()
+        batchDownloadJob = null
     }
 
     fun removeOfflineDownload(songId: String) {

@@ -63,6 +63,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.PulseBeatRepository
+import com.example.ui.components.FloatingBatchDownloadPill
 import com.example.ui.components.FloatingToastPill
 import com.example.ui.components.OfflineStatusBanner
 import com.example.ui.components.PulseBeatTopBar
@@ -246,6 +247,7 @@ fun PulseBeatAppRoot(
     val sleepTimerOption by viewModel.sleepTimerOption.collectAsStateWithLifecycle()
     val sleepRemainingSeconds by viewModel.sleepRemainingSeconds.collectAsStateWithLifecycle()
     val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
+    val batchDownloadState by viewModel.batchDownloadState.collectAsStateWithLifecycle()
 
     val isMasterAdminActive = PulseBeatRepository.isMasterAdmin(activeUserId)
     val activeAccount = if (isMasterAdminActive) {
@@ -335,6 +337,8 @@ fun PulseBeatAppRoot(
                                 isPlaying = playerState.isPlaying,
                                 likedSongIds = likedSongIds,
                                 downloadedSongIds = downloadedSongIds,
+                                downloadingSongIds = downloadingSongIds,
+                                batchDownloadState = batchDownloadState,
                                 onRenamePlaylist = { viewModel.renamePlaylist(playlist.playlistId, it) },
                                 onDeletePlaylist = { viewModel.deletePlaylist(playlist.playlistId) },
                                 onPlayTrack = { song, q -> viewModel.playTrack(song, q) },
@@ -342,7 +346,15 @@ fun PulseBeatAppRoot(
                                 onToggleLike = { viewModel.toggleLike(it) },
                                 onOpenTrackMenu = { viewModel.openTrackContextMenu(it) },
                                 onMoveTrack = { from, to -> viewModel.moveTrackInPlaylist(playlist.playlistId, from, to) },
-                                onRemoveTrackAt = { idx -> viewModel.removeTrackFromPlaylist(playlist.playlistId, idx) }
+                                onRemoveTrackAt = { idx -> viewModel.removeTrackFromPlaylist(playlist.playlistId, idx) },
+                                onDownloadAll = {
+                                    viewModel.downloadCollectionForOffline(
+                                        collectionId = "custom_${playlist.playlistId}",
+                                        collectionTitle = playlist.name,
+                                        tracks = playlist.songs
+                                    )
+                                },
+                                onCancelBatchDownload = { viewModel.cancelBatchDownload() }
                             )
                         } else {
                             LaunchedEffect(detail.playlistId) {
@@ -367,10 +379,22 @@ fun PulseBeatAppRoot(
                             isPlaying = playerState.isPlaying,
                             likedSongIds = likedSongIds,
                             downloadedSongIds = downloadedSongIds,
+                            downloadingSongIds = downloadingSongIds,
+                            collectionId = "album_${alb?.id ?: detail.albumId}",
+                            batchDownloadState = batchDownloadState,
                             onPlayTrack = { song, q -> viewModel.playTrack(song, q) },
                             onShuffleTracks = { viewModel.playShuffleList(it) },
                             onToggleLike = { viewModel.toggleLike(it) },
-                            onOpenTrackMenu = { viewModel.openTrackContextMenu(it) }
+                            onOpenTrackMenu = { viewModel.openTrackContextMenu(it) },
+                            onDownloadAll = {
+                                val albumTitle = alb?.title ?: detail.initialTitle
+                                viewModel.downloadCollectionForOffline(
+                                    collectionId = "album_${alb?.id ?: detail.albumId}",
+                                    collectionTitle = albumTitle,
+                                    tracks = alb?.songs.orEmpty()
+                                )
+                            },
+                            onCancelBatchDownload = { viewModel.cancelBatchDownload() }
                         )
                     }
 
@@ -424,10 +448,22 @@ fun PulseBeatAppRoot(
                             isPlaying = playerState.isPlaying,
                             likedSongIds = likedSongIds,
                             downloadedSongIds = downloadedSongIds,
+                            downloadingSongIds = downloadingSongIds,
+                            collectionId = "playlist_${pl?.id ?: detail.playlistId}",
+                            batchDownloadState = batchDownloadState,
                             onPlayTrack = { song, q -> viewModel.playTrack(song, q) },
                             onShuffleTracks = { viewModel.playShuffleList(it) },
                             onToggleLike = { viewModel.toggleLike(it) },
                             onOpenTrackMenu = { viewModel.openTrackContextMenu(it) },
+                            onDownloadAll = {
+                                val plTitle = pl?.title ?: detail.initialTitle
+                                viewModel.downloadCollectionForOffline(
+                                    collectionId = "playlist_${pl?.id ?: detail.playlistId}",
+                                    collectionTitle = plTitle,
+                                    tracks = pl?.songs.orEmpty()
+                                )
+                            },
+                            onCancelBatchDownload = { viewModel.cancelBatchDownload() },
                             onLoadMoreSongs = { viewModel.loadMoreDetailSongs() }
                         )
                     }
@@ -513,6 +549,7 @@ fun PulseBeatAppRoot(
                                     likedSongIds = likedSongIds,
                                     downloadedSongIds = downloadedSongIds,
                                     downloadingSongIds = downloadingSongIds,
+                                    batchDownloadState = batchDownloadState,
                                     onSelectSubTab = { viewModel.selectLibrarySubTab(it) },
                                     onCreatePlaylist = { viewModel.createNewPlaylist(it) },
                                     onOpenCustomPlaylist = {
@@ -522,6 +559,14 @@ fun PulseBeatAppRoot(
                                     onShuffleTracks = { viewModel.playShuffleList(it) },
                                     onToggleLike = { viewModel.toggleLike(it) },
                                     onOpenTrackMenu = { viewModel.openTrackContextMenu(it) },
+                                    onDownloadAllLiked = {
+                                        viewModel.downloadCollectionForOffline(
+                                            collectionId = "liked_songs",
+                                            collectionTitle = "Liked Songs",
+                                            tracks = likedSongs
+                                        )
+                                    },
+                                    onCancelBatchDownload = { viewModel.cancelBatchDownload() },
                                     onRemoveDownload = { viewModel.removeOfflineDownload(it) },
                                     downloadedToTrackMapper = { viewModel.repository.downloadedEntityToSongTrack(it) }
                                 )
@@ -595,7 +640,11 @@ fun PulseBeatAppRoot(
             onToggleAutoPlaySimilar = { viewModel.setAutoPlaySimilar(it) },
             onNavigateToArtist = { curTrack?.let { viewModel.navigateToArtistForTrack(it) } },
             onNavigateToAlbum = { curTrack?.let { viewModel.navigateToAlbumForTrack(it) } },
-            onOpenContextMenu = { curTrack?.let { viewModel.openTrackContextMenu(it) } }
+            onOpenContextMenu = { curTrack?.let { viewModel.openTrackContextMenu(it) } },
+            downloadedSongIds = downloadedSongIds,
+            onShuffleUpcoming = { viewModel.shuffleUpcomingQueue() },
+            onClearUpcoming = { viewModel.clearUpcomingQueue() },
+            onSaveQueueAsPlaylist = { viewModel.saveQueueAsPlaylist(it) }
         )
 
         // Bottom Sheets & Dialogs
@@ -761,12 +810,28 @@ fun PulseBeatAppRoot(
             )
         }
 
+        // Floating Batch Download Progress Pill (visible across all tabs above Mini Player)
+        FloatingBatchDownloadPill(
+            state = batchDownloadState,
+            onCancel = { viewModel.cancelBatchDownload() },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = if (playerState.currentTrack != null) 140.dp else 82.dp)
+        )
+
         // Floating Auto-Dismissing Toast Pill
         FloatingToastPill(
             message = toastMessage,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = if (playerState.currentTrack != null) 148.dp else 88.dp)
+                .padding(
+                    bottom = when {
+                        batchDownloadState.isActive && playerState.currentTrack != null -> 208.dp
+                        batchDownloadState.isActive -> 150.dp
+                        playerState.currentTrack != null -> 148.dp
+                        else -> 88.dp
+                    }
+                )
         )
     }
 }

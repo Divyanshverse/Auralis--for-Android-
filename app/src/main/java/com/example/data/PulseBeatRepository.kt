@@ -725,6 +725,27 @@ class PulseBeatRepository(private val context: Context) {
         return CustomPlaylistModel(id, userId, cleaned, initialList, now, now)
     }
 
+    suspend fun createPlaylistWithSongs(
+        userId: String,
+        name: String,
+        songs: List<SongTrack>
+    ): CustomPlaylistModel {
+        val cleaned = name.trim().ifBlank { "Queue Mix" }
+        val id = "pl_${UUID.randomUUID().toString().take(8)}"
+        val distinctSongs = songs.distinctBy { it.id }
+        val now = System.currentTimeMillis()
+        val entity = PlaylistEntity(
+            playlistId = id,
+            userId = userId,
+            name = cleaned,
+            songsJson = json.encodeToString(distinctSongs),
+            createdAt = now,
+            updatedAt = now
+        )
+        dao.upsertPlaylist(entity)
+        return CustomPlaylistModel(id, userId, cleaned, distinctSongs, now, now)
+    }
+
     private suspend fun resolvePlaylistForUserOrAdmin(userId: String, playlistId: String): PlaylistEntity? {
         return if (isMasterAdmin(userId)) {
             dao.getAnyPlaylistById(playlistId)

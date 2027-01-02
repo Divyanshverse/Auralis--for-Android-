@@ -844,6 +844,46 @@ object PulseBeatPlayerManager {
         _state.value = st.copy(queue = mutable, currentIndex = newCurrentIdx)
     }
 
+    /**
+     * Shuffles only tracks after `currentIndex` so playback never cuts off or duplicates Now Playing.
+     */
+    fun shuffleUpcomingQueue() {
+        val p = exoPlayer
+        val st = _state.value
+        val curIdx = st.currentIndex
+        if (curIdx < 0 || st.queue.size - (curIdx + 1) < 2) return
+        val prefix = st.queue.take(curIdx + 1)
+        val upcomingShuffled = st.queue.drop(curIdx + 1).shuffled()
+        val newQueue = prefix + upcomingShuffled
+        if (p != null) {
+            val tailStart = curIdx + 1
+            if (p.mediaItemCount > tailStart) {
+                p.removeMediaItems(tailStart, p.mediaItemCount)
+            }
+            val newTailItems = upcomingShuffled.map { buildMediaItem(it) }
+            p.addMediaItems(tailStart, newTailItems)
+        }
+        _state.value = st.copy(queue = newQueue)
+    }
+
+    /**
+     * Removes only upcoming tracks after `currentIndex`, preserving Now Playing and History.
+     */
+    fun clearUpcomingQueue() {
+        val p = exoPlayer
+        val st = _state.value
+        val curIdx = st.currentIndex
+        if (curIdx < 0 || curIdx >= st.queue.lastIndex) return
+        val kept = st.queue.take(curIdx + 1)
+        if (p != null) {
+            val tailStart = curIdx + 1
+            if (p.mediaItemCount > tailStart) {
+                p.removeMediaItems(tailStart, p.mediaItemCount)
+            }
+        }
+        _state.value = st.copy(queue = kept)
+    }
+
     fun applySoundPreset(preset: SoundPreset) {
         audioEffects.setPreset(preset)
     }

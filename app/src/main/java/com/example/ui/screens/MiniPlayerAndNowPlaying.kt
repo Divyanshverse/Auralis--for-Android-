@@ -311,7 +311,11 @@ fun FullScreenNowPlayingSheet(
     onToggleAutoPlaySimilar: (Boolean) -> Unit,
     onNavigateToArtist: () -> Unit,
     onNavigateToAlbum: () -> Unit,
-    onOpenContextMenu: () -> Unit
+    onOpenContextMenu: () -> Unit,
+    downloadedSongIds: Set<String> = emptySet(),
+    onShuffleUpcoming: () -> Unit = {},
+    onClearUpcoming: () -> Unit = {},
+    onSaveQueueAsPlaylist: (String) -> Unit = {}
 ) {
     val track = playerState.currentTrack
     AnimatedVisibility(
@@ -440,11 +444,15 @@ fun FullScreenNowPlayingSheet(
                                 queue = playerState.queue,
                                 currentIndex = playerState.currentIndex,
                                 isPlaying = playerState.isPlaying,
+                                downloadedSongIds = downloadedSongIds,
                                 autoPlaySimilar = autoPlaySimilar,
                                 onToggleAutoPlaySimilar = onToggleAutoPlaySimilar,
                                 onPlayIndex = onPlayQueueIndex,
                                 onRemoveIndex = onRemoveQueueIndex,
-                                onMoveItem = onMoveQueueItem
+                                onMoveItem = onMoveQueueItem,
+                                onShuffleUpcoming = onShuffleUpcoming,
+                                onClearUpcoming = onClearUpcoming,
+                                onSaveQueueAsPlaylist = onSaveQueueAsPlaylist
                             )
                         }
                         else -> {
@@ -1211,148 +1219,6 @@ private fun SyncedLyricsPanel(
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = PbEmerald
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun QueueDrawerPanel(
-    queue: List<SongTrack>,
-    currentIndex: Int,
-    isPlaying: Boolean,
-    autoPlaySimilar: Boolean,
-    onToggleAutoPlaySimilar: (Boolean) -> Unit,
-    onPlayIndex: (Int) -> Unit,
-    onRemoveIndex: (Int) -> Unit,
-    onMoveItem: (Int, Int) -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .clip(RoundedCornerShape(22.dp))
-            .background(PbElevatedCard.copy(alpha = 0.92f))
-            .border(1.dp, PbCardBorder, RoundedCornerShape(22.dp))
-            .padding(14.dp)
-            .testTag("queue_drawer_panel")
-    ) {
-        // Auto-Play Similar Songs Toggle
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(PbInteractiveSurface)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Auto-Play Similar Songs",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = PbTextPrimary,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Keep music playing when the queue ends",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PbTextMuted
-                )
-            }
-            Switch(
-                checked = autoPlaySimilar,
-                onCheckedChange = onToggleAutoPlaySimilar,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = PbTextOnEmerald,
-                    checkedTrackColor = PbEmerald
-                )
-            )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            itemsIndexed(queue, key = { idx, s -> "q_${idx}_${s.id}" }) { idx, song ->
-                val isCurrent = idx == currentIndex
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (isCurrent) PbEmeraldSubtle else Color.Transparent)
-                        .clickable { onPlayIndex(idx) }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (isCurrent) {
-                        AnimatedEqualizerBars(isPlaying = isPlaying)
-                    } else {
-                        Text(
-                            text = "%02d".format(idx + 1),
-                            fontFamily = JetBrainsMono,
-                            fontSize = 11.sp,
-                            color = PbTextDim,
-                            modifier = Modifier.width(22.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = song.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = if (isCurrent) PbEmerald else PbTextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = song.artist,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PbTextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { onMoveItem(idx, idx - 1) },
-                        enabled = idx > 0,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ArrowUpward,
-                            contentDescription = "Move Up",
-                            tint = if (idx > 0) PbTextSecondary else PbTextDim.copy(alpha = 0.25f),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { onMoveItem(idx, idx + 1) },
-                        enabled = idx < queue.lastIndex,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ArrowDownward,
-                            contentDescription = "Move Down",
-                            tint = if (idx < queue.lastIndex) PbTextSecondary else PbTextDim.copy(alpha = 0.25f),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    if (!isCurrent) {
-                        IconButton(
-                            onClick = { onRemoveIndex(idx) },
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Remove from Queue",
-                                tint = PbTextMuted,
-                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
